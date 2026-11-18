@@ -1,0 +1,55 @@
+name: Build GameDiary PPSSPP Plugin
+
+on:
+  push:
+    branches: [ main, master ]
+    paths:
+      - 'ppsspp/**'
+      - '.github/workflows/ppsspp.yml'
+  pull_request:
+    branches: [ main, master ]
+    paths:
+      - 'ppsspp/**'
+      - '.github/workflows/ppsspp.yml'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container:
+      image: pspdev/pspdev:latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          apk add --no-cache build-base python3 zip
+
+      - name: Run Host-Side Validation Tests
+        run: |
+          python3 ppsspp/tests/test_poc_validation.py
+
+      - name: Build PRX Plugin
+        run: |
+          export PSPSDK=$(psp-config --pspsdk-path)
+          export PSPDEV=$(psp-config --pspdev-path)
+          export PATH=$PATH:$PSPDEV/bin
+
+          make -C ppsspp clean || true
+          make -C ppsspp
+
+      - name: Package Plugin Distribution
+        run: |
+          mkdir -p release/PSP/PLUGINS/GameDiaryPPSSPP
+          cp ppsspp/GameDiaryPPSSPP.prx release/PSP/PLUGINS/GameDiaryPPSSPP/
+          cp ppsspp/plugin.ini release/PSP/PLUGINS/GameDiaryPPSSPP/
+          cd release
+          zip -r ../GameDiaryPPSSPP.zip .
+
+      - name: Upload Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameDiaryPPSSPP-Plugin
+          path: GameDiaryPPSSPP.zip
