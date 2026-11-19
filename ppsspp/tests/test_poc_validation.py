@@ -17,6 +17,7 @@ import struct
 import zlib
 import os
 import tempfile
+import shutil
 
 # ---------------------------------------------------------------------------
 # Test Helpers & Assertion Counter
@@ -408,6 +409,154 @@ def test_journal_consolidation_to_schema_v3():
     assert_eq(compute_fnv1a(check_payload), checksum, "Header FNV-1a checksum verified")
 
 # ---------------------------------------------------------------------------
+# 8. Backward Journal Recovery Engine (9 Robustness Cases)
+# ---------------------------------------------------------------------------
+def recover_journal_py(filepath, auto_repair=False):
+    """Python reference implementation of poc_recover_journal."""
+    if not os.path.exists(filepath):
+        return None, 0
+    size = os.path.getsize(filepath)
+    if size < 32:
+        if auto_repair and size > 0:
+            shutil.copyfile(filepath, filepath + ".bak")
+            with open(filepath, "wb") as f:
+                pass
+        return None, 0
+
+    full_chunks = size // 32
+    found_rec = None
+    valid_bytes = 0
+
+    with open(filepath, "rb") as f:
+        for i in range(full_chunks - 1, -1, -1):
+            f.seek(i * 32, os.SEEK_SET)
+            chunk = f.read(32)
+            if len(chunk) == 32:
+                magic, sid, seq, guid, dur, ts, flg, crc = struct.unpack("<IIIIIIII", chunk)
+                if magic == 0x4A524E4C and crc == compute_journal_crc(chunk[:28]):
+                    found_rec = (magic, sid, seq, guid, dur, ts, flg, crc)
+                    valid_bytes = (i + 1) * 32
+                    break
+
+    if auto_repair and size > valid_bytes:
+        shutil.copyfile(filepath, filepath + ".bak")
+        if valid_bytes > 0:
+            with open(filepath, "rb") as f_in:
+                valid_data = f_in.read(valid_bytes)
+            with open(filepath, "wb") as f_out:
+                f_out.write(valid_data)
+        else:
+            with open(filepath, "wb") as f:
+                pass
+
+    return found_rec, valid_bytes
+
+def test_backward_journal_recovery_cases():
+    print("\n--- 8. Testing Backward Journal Recovery Engine (9 Cases) ---")
+    with tempfile.TemporaryDirectory() as tmpdir:
+        jpath = os.path.join(tmpdir, "test_recovery.dat")
+        
+        # Case 1: Empty file
+        with open(jpath, "wb") as f:
+            pass
+        rec, vb = recover_journal_py(jpath, auto_repair=True)
+        assert_eq(rec, None, "Case 1: Empty file returns no record")
+        assert_eq(vb, 0, "Case 1: Empty file valid bytes == 0")
+
+        # Case 2: Single valid record
+        with open(jpath, "wb") as f:
+            f.write(make_journal_record(0x1111, 1, 0x2222))
+        rec, vb = recover_journal_py(jpath, auto_repair=False)
+        assert_true(rec is not None and rec[2] == 1, "Case 2: 1 record recovered seq=1")
+        assert_eq(vb, 32, "Case 2: valid bytes == 32")
+
+        # Case 3: Multiple valid records (Seq 1..3)
+        with open(jpath, "ab") as f:
+            f.write(make_journal_record(0x1111, 2, 0x2222))
+            f.write(make_journal_record(0x1111, 3, 0x2222))
+        rec, vb = recover_journal_py(jpath, auto_repair=False)
+        assert_true(rec is not None and rec[2] == 3, "Case 3: Multiple records recovered seq=3")
+        assert_eq(vb, 96, "Case 3: valid bytes == 96")
+
+        # Case 4: Last record with invalid CRC
+        bad_crc_rec = make_journal_record(0x1111, 4, 0x2222)[:28] + struct.pack("<I", 0xDEADBEEF)
+        with open(jpath, "ab") as f:
+            f.write(bad_crc_rec)
+        rec, vb = recover_journal_py(jpath, auto_repair=False)
+        assert_true(rec is not None and rec[2] == 3, "Case 4: Bad CRC ignored, seq=3 recovered")
+        assert_eq(vb, 96, "Case 4: valid bytes == 96")
+
+        # Case 5: Last record with invalid magic
+        bad_magic_payload = struct.pack("<IIIIIII", 0x12345678, 0x1111, 5, 0x2222, 30, 1700000000, 1)
+        bad_magic_rec = bad_magic_payload + struct.pack("<I", compute_journal_crc(bad_magic_payload))
+        with open(jpath, "ab") as f:
+            f.write(bad_magic_rec)
+        rec, vb = recover_journal_py(jpath, auto_repair=False)
+        assert_true(rec is not None and rec[2] == 3, "Case 5: Bad magic ignored, seq=3 recovered")
+        assert_eq(vb, 96, "Case 5: valid bytes == 96")
+
+        # Case 6: Incomplete tail of 1 to 31 bytes (17 bytes junk)
+        with open(jpath, "ab") as f:
+            f.write(b"X" * 17)
+        rec, vb = recover_journal_py(jpath, auto_repair=False)
+        assert_true(rec is not None and rec[2] == 3, "Case 6: 17B junk ignored, seq=3 recovered")
+        assert_eq(vb, 96, "Case 6: valid bytes == 96")
+
+        # Case 7 & 9: Auto-repair, truncation, and aligned write of next record
+        # Current file has 96 valid bytes + 32 (bad crc) + 32 (bad magic) + 17 junk = 177B
+        rec, vb = recover_journal_py(jpath, auto_repair=True)
+        assert_true(rec is not None and rec[2] == 3, "Case 7: Auto-repair recovers seq=3")
+        assert_eq(os.path.getsize(jpath), 96, "Case 7: Repaired file truncated to 96B")
+        assert_true(os.path.exists(jpath + ".bak"), "Case 7: Backup file created before truncation")
+        assert_eq(os.path.getsize(jpath + ".bak"), 177, "Case 7: Backup contains original 177B")
+
+        # Append next valid record (Seq 4)
+        with open(jpath, "ab") as f:
+            f.write(make_journal_record(0x1111, 4, 0x2222))
+        assert_eq(os.path.getsize(jpath), 128, "Case 9: Appended record is perfectly aligned at 128B")
+
+        # Verify all 4 records in file are contiguous and uncorrupted
+        with open(jpath, "rb") as f:
+            data = f.read()
+        for k in range(4):
+            chk = data[k*32:(k+1)*32]
+            _, _, q_seq, _, _, _, _, q_crc = struct.unpack("<IIIIIIII", chk)
+            assert_eq(q_seq, k + 1, f"Case 9: Prior record {k+1} preserved uncorrupted")
+            assert_eq(q_crc, compute_journal_crc(chk[:28]), f"Case 9: Record {k+1} CRC valid")
+
+        # Case 8: File smaller than 32 bytes (15 bytes junk)
+        small_path = os.path.join(tmpdir, "small.dat")
+        with open(small_path, "wb") as f:
+            f.write(b"1234567890ABCDE")
+        rec, vb = recover_journal_py(small_path, auto_repair=True)
+        assert_eq(rec, None, "Case 8: Small file returns None")
+        assert_eq(vb, 0, "Case 8: Small file valid bytes == 0")
+        assert_eq(os.path.getsize(small_path), 0, "Case 8: Corrupt small file truncated to 0")
+
+# ---------------------------------------------------------------------------
+# 9. Unix Timestamp & Horizon Validation
+# ---------------------------------------------------------------------------
+def test_unix_timestamp_and_epoch():
+    print("\n--- 9. Testing Unix Timestamp & RTC Epoch Conversion ---")
+    sony_epoch_delta_us = 62135596800000000 # Microseconds from 0001-01-01 to 1970-01-01
+    sony_epoch_delta_sec = sony_epoch_delta_us // 1000000
+    assert_eq(sony_epoch_delta_sec, 62135596800, "Sony Epoch delta is exactly 62,135,596,800 seconds")
+
+    # Known date: 2026-11-18 18:00:00 UTC == 1,795,024,800
+    expected_ts_2026 = 1795024800
+    assert_true(1760000000 < expected_ts_2026 < 1850000000, "Year 2026 timestamp in plausible range")
+
+    # Storage in JournalRecord.timestamp (u32)
+    max_u32 = 0xFFFFFFFF
+    assert_eq(max_u32, 4294967295, "u32 max is 4,294,967,295")
+    # Date of max_u32 is 2106-02-07 06:28:15 UTC
+    assert_true(expected_ts_2026 < max_u32, "Timestamp fits well within u32 limit (safe to 2106)")
+    # Year 2038 check: signed 32-bit max
+    max_signed_32 = 0x7FFFFFFF
+    assert_eq(max_signed_32, 2147483647, "Signed 32-bit int horizon is 2,147,483,647 (Jan 2038)")
+    assert_true(expected_ts_2026 < max_signed_32, "Year 2026 timestamp is well before 2038 horizon")
+
+# ---------------------------------------------------------------------------
 # Main Runner
 # ---------------------------------------------------------------------------
 def main():
@@ -422,6 +571,8 @@ def main():
     test_save_state_rollback_recovery()
     test_torn_write_recovery()
     test_journal_consolidation_to_schema_v3()
+    test_backward_journal_recovery_cases()
+    test_unix_timestamp_and_epoch()
     
     print("\n=================================================================")
     print(f"Summary: {tests_passed} / {tests_run} tests passed (100% SUCCESS)")

@@ -1,0 +1,488 @@
+/**
+ * -------------------------------------------------------------
+ *  GameDiary PPSSPP — Mock PSPSDK Kernel Implementation
+ * -------------------------------------------------------------
+ */
+
+#define NO_MOCK_MALLOC
+#include "mock_pspkernel.h"
+#include <string.h>
+#include <stdlib.h>
+#include <stdio.h>
+
+#define MAX_VFS_FILES 128
+#define MAX_VFS_FDS   32
+#define MAX_VFS_DIRS  16
+#define MAX_FILE_SIZE (512 * 1024)
+
+typedef struct {
+    char path[256];
+    u8 *data;
+    size_t size;
+    size_t capacity;
+    ScePspDateTime mtime;
+    int is_used;
+} VfsFile;
+
+typedef struct {
+    int file_idx;
+    SceOff offset;
+    int flags;
+    int is_open;
+} VfsFd;
+
+typedef struct {
+    char dirname[256];
+    int current_idx;
+    int is_open;
+} VfsDir;
+
+static VfsFile s_files[MAX_VFS_FILES];
+static VfsFd   s_fds[MAX_VFS_FDS];
+static VfsDir  s_dirs[MAX_VFS_DIRS];
+
+static int    s_fail_open = 0;
+static int    s_fail_open_skip = 0;
+static int    s_fail_read = 0;
+static int    s_fail_write = 0;
+static int    s_fail_write_skip = 0;
+static size_t s_write_limit = 0;
+static int    s_fail_sync = 0;
+static int    s_fail_rename = 0;
+static int    s_fail_remove = 0;
+static int    s_fail_getstat = 0;
+static int    s_fail_dopen = 0;
+static int    s_fail_dread = 0;
+static int    s_fail_rtc = 0;
+static int    s_fail_lseek = 0;
+static int    s_fail_malloc = 0;
+static int    s_fail_malloc_skip = 0;
+static u64    s_simulated_tick = 1000000ULL;
+
+void mock_vfs_reset(void) {
+    for (int i = 0; i < MAX_VFS_FILES; i++) {
+        if (s_files[i].is_used && s_files[i].data) {
+            free(s_files[i].data);
+            s_files[i].data = NULL;
+        }
+        s_files[i].is_used = 0;
+        s_files[i].size = 0;
+        s_files[i].capacity = 0;
+        s_files[i].path[0] = '\0';
+    }
+    for (int i = 0; i < MAX_VFS_FDS; i++) {
+        s_fds[i].is_open = 0;
+    }
+    for (int i = 0; i < MAX_VFS_DIRS; i++) {
+        s_dirs[i].is_open = 0;
+    }
+    s_fail_open = 0;
+    s_fail_open_skip = 0;
+    s_fail_read = 0;
+    s_fail_write = 0;
+    s_fail_write_skip = 0;
+    s_write_limit = 0;
+    s_fail_sync = 0;
+    s_fail_rename = 0;
+    s_fail_remove = 0;
+    s_fail_getstat = 0;
+    s_fail_dopen = 0;
+    s_fail_dread = 0;
+    s_fail_rtc = 0;
+    s_fail_lseek = 0;
+    s_fail_malloc = 0;
+    s_fail_malloc_skip = 0;
+    s_simulated_tick = 1000000ULL;
+}
+
+static int find_file(const char *path) {
+    if (!path) return -1;
+    for (int i = 0; i < MAX_VFS_FILES; i++) {
+        if (s_files[i].is_used && strcmp(s_files[i].path, path) == 0) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+static int alloc_file(const char *path) {
+    int idx = find_file(path);
+    if (idx >= 0) return idx;
+
+    for (int i = 0; i < MAX_VFS_FILES; i++) {
+        if (!s_files[i].is_used) {
+            s_files[i].is_used = 1;
+            strncpy(s_files[i].path, path, sizeof(s_files[i].path) - 1);
+            s_files[i].data = (u8 *)malloc(256);
+            s_files[i].size = 0;
+            s_files[i].capacity = 256;
+            s_files[i].mtime.year = 2026;
+            s_files[i].mtime.month = 11;
+            s_files[i].mtime.day = 18;
+            s_files[i].mtime.hour = 21;
+            s_files[i].mtime.minute = 0;
+            s_files[i].mtime.second = 0;
+            return i;
+        }
+    }
+    return -1;
+}
+
+int mock_vfs_write_file(const char *path, const void *data, size_t size) {
+    int idx = alloc_file(path);
+    if (idx < 0) return -1;
+
+    if (s_files[idx].capacity < size) {
+        u8 *new_buf = (u8 *)realloc(s_files[idx].data, size + 256);
+        if (!new_buf) return -1;
+        s_files[idx].data = new_buf;
+        s_files[idx].capacity = size + 256;
+    }
+    if (size > 0 && data) {
+        memcpy(s_files[idx].data, data, size);
+    }
+    s_files[idx].size = size;
+    return 0;
+}
+
+int mock_vfs_read_file(const char *path, void *data, size_t max_size, size_t *out_size) {
+    int idx = find_file(path);
+    if (idx < 0) return -1;
+
+    size_t to_copy = s_files[idx].size < max_size ? s_files[idx].size : max_size;
+    if (to_copy > 0 && data) {
+        memcpy(data, s_files[idx].data, to_copy);
+    }
+    if (out_size) *out_size = s_files[idx].size;
+    return 0;
+}
+
+int mock_vfs_file_exists(const char *path) {
+    return find_file(path) >= 0;
+}
+
+size_t mock_vfs_get_file_size(const char *path) {
+    int idx = find_file(path);
+    if (idx < 0) return 0;
+    return s_files[idx].size;
+}
+
+void mock_set_fail_open(int fail) { s_fail_open = fail; }
+void mock_set_fail_read(int count) { s_fail_read = count; }
+void mock_set_fail_write(int count) { s_fail_write = count; }
+void mock_set_write_limit(size_t limit) { s_write_limit = limit; }
+void mock_set_fail_sync(int count) { s_fail_sync = count; }
+void mock_set_fail_rename(int fail) { s_fail_rename = fail; }
+void mock_set_fail_remove(int fail) { s_fail_remove = fail; }
+void mock_set_fail_getstat(int fail) { s_fail_getstat = fail; }
+void mock_set_fail_dopen(int fail) { s_fail_dopen = fail; }
+void mock_set_fail_dread(int count) { s_fail_dread = count; }
+void mock_set_simulated_tick(u64 tick) { s_simulated_tick = tick; }
+void mock_set_simulated_mtime(const char *path, u16 year, u8 month, u8 day, u8 hour, u8 minute, u8 second) {
+    int idx = find_file(path);
+    if (idx >= 0) {
+        s_files[idx].mtime.year = year;
+        s_files[idx].mtime.month = month;
+        s_files[idx].mtime.day = day;
+        s_files[idx].mtime.hour = hour;
+        s_files[idx].mtime.minute = minute;
+        s_files[idx].mtime.second = second;
+    }
+}
+
+SceUID sceIoOpen(const char *file, int flags, SceMode mode) {
+    (void)mode;
+    if (s_fail_open_skip > 0) {
+        s_fail_open_skip--;
+    } else if (s_fail_open > 0) {
+        s_fail_open--;
+        return -1;
+    }
+
+    int f_idx = find_file(file);
+    if (f_idx < 0) {
+        if (flags & PSP_O_CREAT) {
+            f_idx = alloc_file(file);
+            if (f_idx < 0) return -1;
+        } else {
+            return -1;
+        }
+    }
+
+    if (flags & PSP_O_TRUNC) {
+        s_files[f_idx].size = 0;
+    }
+
+    for (int i = 0; i < MAX_VFS_FDS; i++) {
+        if (!s_fds[i].is_open) {
+            s_fds[i].is_open = 1;
+            s_fds[i].file_idx = f_idx;
+            s_fds[i].flags = flags;
+            s_fds[i].offset = (flags & PSP_O_APPEND) ? (SceOff)s_files[f_idx].size : 0;
+            return (SceUID)(i + 1);
+        }
+    }
+    return -1;
+}
+
+int sceIoClose(SceUID fd) {
+    int idx = (int)fd - 1;
+    if (idx < 0 || idx >= MAX_VFS_FDS || !s_fds[idx].is_open) {
+        return -1;
+    }
+    s_fds[idx].is_open = 0;
+    return 0;
+}
+
+int sceIoRead(SceUID fd, void *data, SceSize size) {
+    int idx = (int)fd - 1;
+    if (idx < 0 || idx >= MAX_VFS_FDS || !s_fds[idx].is_open) return -1;
+    if (s_fail_read > 0) {
+        s_fail_read--;
+        return -1;
+    }
+
+    int f_idx = s_fds[idx].file_idx;
+    if (s_fds[idx].offset >= (SceOff)s_files[f_idx].size) {
+        return 0;
+    }
+
+    size_t available = (size_t)(s_files[f_idx].size - s_fds[idx].offset);
+    size_t to_read = size < available ? size : available;
+
+    if (to_read > 0 && data) {
+        memcpy(data, s_files[f_idx].data + s_fds[idx].offset, to_read);
+    }
+    s_fds[idx].offset += to_read;
+    return (int)to_read;
+}
+
+int sceIoWrite(SceUID fd, const void *data, SceSize size) {
+    int idx = (int)fd - 1;
+    if (idx < 0 || idx >= MAX_VFS_FDS || !s_fds[idx].is_open) return -1;
+    if (s_fail_write_skip > 0) {
+        s_fail_write_skip--;
+    } else if (s_fail_write > 0) {
+        s_fail_write--;
+        return -1;
+    }
+
+    size_t actual_size = size;
+    if (s_write_limit > 0 && actual_size > s_write_limit) {
+        actual_size = s_write_limit;
+    }
+
+    int f_idx = s_fds[idx].file_idx;
+    SceOff new_end = s_fds[idx].offset + actual_size;
+
+    if ((size_t)new_end > s_files[f_idx].capacity) {
+        size_t new_cap = (size_t)new_end + 512;
+        u8 *new_buf = (u8 *)realloc(s_files[f_idx].data, new_cap);
+        if (!new_buf) return -1;
+        s_files[f_idx].data = new_buf;
+        s_files[f_idx].capacity = new_cap;
+    }
+
+    if (actual_size > 0 && data) {
+        memcpy(s_files[f_idx].data + s_fds[idx].offset, data, actual_size);
+    }
+    s_fds[idx].offset += actual_size;
+    if ((size_t)s_fds[idx].offset > s_files[f_idx].size) {
+        s_files[f_idx].size = (size_t)s_fds[idx].offset;
+    }
+    return (int)actual_size;
+}
+
+SceOff sceIoLseek(SceUID fd, SceOff offset, int whence) {
+    if (s_fail_lseek > 0) {
+        s_fail_lseek--;
+        return -1;
+    }
+    int idx = (int)fd - 1;
+    if (idx < 0 || idx >= MAX_VFS_FDS || !s_fds[idx].is_open) return -1;
+
+    int f_idx = s_fds[idx].file_idx;
+    SceOff target = 0;
+    if (whence == PSP_SEEK_SET) {
+        target = offset;
+    } else if (whence == PSP_SEEK_CUR) {
+        target = s_fds[idx].offset + offset;
+    } else if (whence == PSP_SEEK_END) {
+        target = (SceOff)s_files[f_idx].size + offset;
+    } else {
+        return -1;
+    }
+
+    if (target < 0) target = 0;
+    s_fds[idx].offset = target;
+    return target;
+}
+
+int sceIoRemove(const char *file) {
+    if (s_fail_remove) {
+        s_fail_remove--;
+        return -1;
+    }
+    int idx = find_file(file);
+    if (idx < 0) return -1;
+
+    if (s_files[idx].data) {
+        free(s_files[idx].data);
+        s_files[idx].data = NULL;
+    }
+    s_files[idx].is_used = 0;
+    s_files[idx].size = 0;
+    s_files[idx].capacity = 0;
+    s_files[idx].path[0] = '\0';
+    return 0;
+}
+
+int sceIoRename(const char *oldname, const char *newname) {
+    if (s_fail_rename) {
+        s_fail_rename--;
+        return -1;
+    }
+    int old_idx = find_file(oldname);
+    if (old_idx < 0) return -1;
+
+    int new_idx = find_file(newname);
+    if (new_idx >= 0 && new_idx != old_idx) {
+        /* Overwrite destination */
+        sceIoRemove(newname);
+    }
+    strncpy(s_files[old_idx].path, newname, sizeof(s_files[old_idx].path) - 1);
+    return 0;
+}
+
+int sceIoSync(const char *dev, unsigned int flag) {
+    (void)dev;
+    (void)flag;
+    if (s_fail_sync > 0) {
+        s_fail_sync--;
+        return -1;
+    }
+    return 0;
+}
+
+int sceIoGetstat(const char *file, SceIoStat *stat) {
+    if (s_fail_getstat) {
+        s_fail_getstat--;
+        return -1;
+    }
+    int idx = find_file(file);
+    if (idx < 0) return -1;
+
+    if (stat) {
+        memset(stat, 0, sizeof(SceIoStat));
+        stat->st_size = (SceOff)s_files[idx].size;
+        stat->sce_st_mtime = s_files[idx].mtime;
+    }
+    return 0;
+}
+
+int sceIoMkdir(const char *dir, SceMode mode) {
+    (void)dir;
+    (void)mode;
+    return 0;
+}
+
+SceUID sceIoDopen(const char *dirname) {
+    if (s_fail_dopen) {
+        s_fail_dopen--;
+        return -1;
+    }
+    for (int i = 0; i < MAX_VFS_DIRS; i++) {
+        if (!s_dirs[i].is_open) {
+            s_dirs[i].is_open = 1;
+            strncpy(s_dirs[i].dirname, dirname, sizeof(s_dirs[i].dirname) - 1);
+            s_dirs[i].current_idx = 0;
+            return (SceUID)(i + 100);
+        }
+    }
+    return -1;
+}
+
+int sceIoDread(SceUID fd, SceIoDirent *dir) {
+    int d_idx = (int)fd - 100;
+    if (d_idx < 0 || d_idx >= MAX_VFS_DIRS || !s_dirs[d_idx].is_open) return -1;
+    if (s_fail_dread > 0) {
+        s_fail_dread--;
+        return -1;
+    }
+
+    size_t dlen = strlen(s_dirs[d_idx].dirname);
+    while (s_dirs[d_idx].current_idx < MAX_VFS_FILES) {
+        int f_idx = s_dirs[d_idx].current_idx++;
+        if (s_files[f_idx].is_used) {
+            if (strncmp(s_files[f_idx].path, s_dirs[d_idx].dirname, dlen) == 0) {
+                const char *rel_name = s_files[f_idx].path + dlen;
+                while (*rel_name == '/' || *rel_name == '\\') rel_name++;
+                if (*rel_name != '\0' && strchr(rel_name, '/') == NULL && strchr(rel_name, '\\') == NULL) {
+                    if (dir) {
+                        memset(dir, 0, sizeof(SceIoDirent));
+                        strncpy(dir->d_name, rel_name, sizeof(dir->d_name) - 1);
+                        dir->d_stat.st_size = (SceOff)s_files[f_idx].size;
+                        dir->d_stat.sce_st_mtime = s_files[f_idx].mtime;
+                    }
+                    return 1;
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int sceIoDclose(SceUID fd) {
+    int d_idx = (int)fd - 100;
+    if (d_idx < 0 || d_idx >= MAX_VFS_DIRS || !s_dirs[d_idx].is_open) return -1;
+    s_dirs[d_idx].is_open = 0;
+    return 0;
+}
+
+void mock_set_fail_rtc(int fail) {
+    s_fail_rtc = fail;
+}
+
+void mock_set_fail_open_skip(int skip, int count) {
+    s_fail_open_skip = skip;
+    s_fail_open = count;
+}
+
+void mock_set_fail_write_skip(int skip, int count) {
+    s_fail_write_skip = skip;
+    s_fail_write = count;
+}
+
+void mock_set_fail_lseek(int count) {
+    s_fail_lseek = count;
+}
+
+void mock_set_fail_malloc(int count) {
+    s_fail_malloc = count;
+}
+
+void mock_set_fail_malloc_skip(int skip, int count) {
+    s_fail_malloc_skip = skip;
+    s_fail_malloc = count;
+}
+
+void *mock_malloc(size_t size) {
+    if (s_fail_malloc_skip > 0) {
+        s_fail_malloc_skip--;
+    } else if (s_fail_malloc > 0) {
+        s_fail_malloc--;
+        return NULL;
+    }
+    return malloc(size);
+}
+
+void mock_free(void *ptr) {
+    free(ptr);
+}
+
+int sceRtcGetCurrentTick(u64 *tick) {
+    if (s_fail_rtc) return -1;
+    if (!tick) return -1;
+    *tick = s_simulated_tick;
+    return 0;
+}

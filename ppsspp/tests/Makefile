@@ -1,0 +1,59 @@
+CC = gcc
+CFLAGS = -std=c99 -Wall -Wextra -DTESTING -I../include -I. -fprofile-arcs -ftest-coverage -g -O0
+LDFLAGS = -fprofile-arcs -ftest-coverage
+
+SRCS = ../src/journal_serialization.c \
+       ../src/clock_provider.c \
+       ../src/clock_filter.c \
+       ../src/game_detector.c \
+       ../src/session_manager.c \
+       ../src/journal_engine.c \
+       ../src/rollback_reconciler.c \
+       ../src/persistence_manager.c \
+       ../src/journal_consolidator.c \
+       ../src/recovery_manager.c \
+       ../src/journal_migrator.c \
+       ../src/tracker_core.c \
+       mock_pspkernel.c \
+       test_serialization.c \
+       test_clock_filter.c \
+       test_clock_provider.c \
+       test_game_detector.c \
+       test_session_manager.c \
+       test_journal_engine.c \
+       test_rollback_reconciler.c \
+       test_persistence.c \
+       test_journal_consolidator.c \
+       test_recovery_manager.c \
+       test_journal_migrator.c \
+       test_tracker_core.c \
+       test_fuzzing.c \
+       test_runner.c
+
+OBJS = $(SRCS:.c=.o)
+
+TARGET = test_runner
+
+all: $(TARGET)
+
+$(TARGET): $(OBJS)
+	$(CC) $(OBJS) $(LDFLAGS) -o $@
+
+%.o: %.c
+	$(CC) $(CFLAGS) -c $< -o $@
+
+test: $(TARGET)
+	./$(TARGET)
+
+coverage: test
+	lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc branch_coverage=1 --ignore-errors inconsistent,gcov,unused || \
+	lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc lcov_branch_coverage=1
+	lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc branch_coverage=1 --ignore-errors inconsistent,unused || \
+	lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc lcov_branch_coverage=1
+	genhtml coverage_ppsspp.info --output-directory coverage_html --branch-coverage || true
+	lcov --list coverage_ppsspp.info --rc branch_coverage=1 || lcov --list coverage_ppsspp.info
+
+clean:
+	rm -rf $(TARGET) $(OBJS) *.gcno *.gcda ../src/*.gcno ../src/*.gcda coverage*.info coverage_html
+
+.PHONY: all test coverage clean

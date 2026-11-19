@@ -1,6 +1,6 @@
 /**
  * -------------------------------------------------------------
- *  GameDiary PPSSPP — Proof of Concept Main Entry Point
+ *  GameDiary PPSSPP — Production Tracker Main Entry Point
  * -------------------------------------------------------------
  */
 
@@ -10,6 +10,7 @@
 
 #include "poc_tests.h"
 #include "ppsspp_emu_api.h"
+#include "tracker_core.h"
 
 // PSP Module Info: Name, Attributes (0 = User Mode), Major Version, Minor Version
 PSP_MODULE_INFO("GameDiaryPPSSPP", 0, 1, 0);
@@ -17,8 +18,9 @@ PSP_NO_CREATE_MAIN_THREAD();
 
 static SceUID g_thid = -1;
 static volatile int g_running = 1;
+static TrackerCore g_tracker;
 
-static int poc_thread_entry(SceSize args, void *argp) {
+static int tracker_thread_entry(SceSize args, void *argp) {
     (void)args;
     (void)argp;
 
@@ -28,11 +30,21 @@ static int poc_thread_entry(SceSize args, void *argp) {
     // Run reproducible validation test suite
     poc_run_all_tests();
 
-    // Heartbeat monitoring loop (simulates live tracker behavior)
+    // Initialize live heartbeat tracking and telemetry
+    poc_heartbeat_init();
+
+    // Initialize production tracker core
+    tracker_core_init(&g_tracker, "ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals");
+
+    // Main tracking loop (1.0s ticks)
     while (g_running) {
         sceKernelDelayThread(1000000); // 1.0 second delay
+        poc_heartbeat_tick();
+        tracker_core_tick(&g_tracker);
     }
 
+    // Flush and consolidate on exit
+    tracker_core_shutdown(&g_tracker);
     return 0;
 }
 
@@ -45,7 +57,7 @@ int module_start(SceSize args, void *argp) {
     g_running = 1;
 
     // Create background worker thread with user priority (0x18) and 64KB stack
-    g_thid = sceKernelCreateThread("GameDiaryPocThread", poc_thread_entry, 0x18, 0x10000, 0, NULL);
+    g_thid = sceKernelCreateThread("GameDiaryTrackThread", tracker_thread_entry, 0x18, 0x10000, 0, NULL);
     if (g_thid >= 0) {
         sceKernelStartThread(g_thid, 0, NULL);
     } else {
@@ -64,11 +76,19 @@ int module_stop(SceSize args, void *argp) {
     g_running = 0;
 
     if (g_thid >= 0) {
-        SceUInt timeout = 500000; // 500ms timeout
+        SceUInt timeout = 1000000; // 1.0s timeout
         sceKernelWaitThreadEnd(g_thid, &timeout);
         sceKernelDeleteThread(g_thid);
         g_thid = -1;
     }
 
     return 0;
+}
+
+// Minimal exit handler required by newlib libc when building PRX with -nostartfiles
+void _exit(int status) {
+    (void)status;
+    while (1) {
+        sceKernelDelayThread(1000000);
+    }
 }

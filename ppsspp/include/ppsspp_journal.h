@@ -18,6 +18,7 @@
 #define JOURNAL_MAGIC 0x4A524E4C  /* "JRNL" */
 #define JOURNAL_FLAG_NORMAL 0x01
 #define JOURNAL_FLAG_SESSION_END 0x02
+#define JOURNAL_FLAG_ROLLBACK_RECONCILED 0x04
 
 #pragma pack(push, 1)
 
@@ -32,7 +33,7 @@ typedef struct {
   u32 game_uid;       // CRC32 of game_id
   u32 slice_duration; // Active seconds played in this slice (e.g. 30s)
   u32 timestamp;      // Host UNIX epoch when slice completed
-  u32 flags;          // 0x01 = normal slice, 0x02 = session end
+  u32 flags;          // 0x01 = normal slice, 0x02 = session end, 0x04 = rollback reconciled
   u32 checksum;       // CRC32 of preceding 28 bytes
 } __attribute__((packed, aligned(4))) JournalRecord;
 

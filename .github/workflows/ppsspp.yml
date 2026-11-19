@@ -25,11 +25,20 @@ jobs:
 
       - name: Install build tools
         run: |
-          apk add --no-cache build-base python3 zip
+          apk add --no-cache build-base python3 zip lcov
 
-      - name: Run Host-Side Validation Tests
+      - name: Run Host-Side PoC Validation Tests
         run: |
           python3 ppsspp/tests/test_poc_validation.py
+
+      - name: Run Production Unit Tests & Coverage
+        run: |
+          cd ppsspp/tests
+          sh run_coverage.sh
+
+      - name: Verify Coverage Quality Gate
+        run: |
+          python3 .github/scripts/check_ppsspp_coverage.py --min-line 98.0 --min-func 100.0 --min-branch 75.0
 
       - name: Build PRX Plugin
         run: |

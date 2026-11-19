@@ -1,5 +1,17 @@
 TARGET = GameDiaryPPSSPP
-OBJS = src/main.o src/poc_tests.o
+OBJS = src/main.o src/poc_tests.o \
+       src/journal_serialization.o \
+       src/clock_provider.o \
+       src/clock_filter.o \
+       src/game_detector.o \
+       src/session_manager.o \
+       src/journal_engine.o \
+       src/rollback_reconciler.o \
+       src/persistence_manager.o \
+       src/journal_consolidator.o \
+       src/recovery_manager.o \
+       src/journal_migrator.o \
+       src/tracker_core.o
 
 INCDIR = include ../include
 CFLAGS = -O2 -Os -G0 -Wall -Wextra -fshort-wchar -fno-pic -mno-check-zero-division -Iinclude -I../include
@@ -11,6 +23,8 @@ PRX_EXPORTS = exports.exp
 
 USE_PSPSDK_LIBC = 1
 USE_PSPSDK_LIBS = 1
+
+LDFLAGS += -nostartfiles
 
 LIBS = -lpsprtc -lpspctrl -lpspdisplay -lgcc
 
