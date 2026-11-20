@@ -93,6 +93,7 @@ void mock_vfs_reset(void) {
     s_fail_malloc = 0;
     s_fail_malloc_skip = 0;
     s_simulated_tick = 1000000ULL;
+    mock_reset_active_modules();
 }
 
 static int find_file(const char *path) {
@@ -417,11 +418,52 @@ int sceIoDread(SceUID fd, SceIoDirent *dir) {
             if (strncmp(s_files[f_idx].path, s_dirs[d_idx].dirname, dlen) == 0) {
                 const char *rel_name = s_files[f_idx].path + dlen;
                 while (*rel_name == '/' || *rel_name == '\\') rel_name++;
-                if (*rel_name != '\0' && strchr(rel_name, '/') == NULL && strchr(rel_name, '\\') == NULL) {
+                if (*rel_name != '\0') {
+                    char child_name[256];
+                    const char *slash = strpbrk(rel_name, "/\\");
+                    int is_dir = 0;
+                    if (slash != NULL) {
+                        size_t seg_len = (size_t)(slash - rel_name);
+                        if (seg_len >= sizeof(child_name)) seg_len = sizeof(child_name) - 1;
+                        memcpy(child_name, rel_name, seg_len);
+                        child_name[seg_len] = '\0';
+                        is_dir = 1;
+
+                        /* Check if we already returned this directory in an earlier file */
+                        int already_seen = 0;
+                        for (int prev = 0; prev < f_idx; prev++) {
+                            if (s_files[prev].is_used &&
+                                strncmp(s_files[prev].path, s_dirs[d_idx].dirname, dlen) == 0) {
+                                const char *p_rel = s_files[prev].path + dlen;
+                                while (*p_rel == '/' || *p_rel == '\\') p_rel++;
+                                const char *p_slash = strpbrk(p_rel, "/\\");
+                                if (p_slash != NULL) {
+                                    size_t p_len = (size_t)(p_slash - p_rel);
+                                    if (p_len == seg_len && strncmp(p_rel, child_name, seg_len) == 0) {
+                                        already_seen = 1;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (already_seen) {
+                            continue;
+                        }
+                    } else {
+                        strncpy(child_name, rel_name, sizeof(child_name) - 1);
+                        child_name[sizeof(child_name) - 1] = '\0';
+                    }
+
                     if (dir) {
                         memset(dir, 0, sizeof(SceIoDirent));
-                        strncpy(dir->d_name, rel_name, sizeof(dir->d_name) - 1);
-                        dir->d_stat.st_size = (SceOff)s_files[f_idx].size;
+                        strncpy(dir->d_name, child_name, sizeof(dir->d_name) - 1);
+                        if (is_dir) {
+                            dir->d_stat.st_mode = 0040777;
+                            dir->d_stat.st_size = 0;
+                        } else {
+                            dir->d_stat.st_mode = 0100777;
+                            dir->d_stat.st_size = (SceOff)s_files[f_idx].size;
+                        }
                         dir->d_stat.sce_st_mtime = s_files[f_idx].mtime;
                     }
                     return 1;
@@ -484,5 +526,44 @@ int sceRtcGetCurrentTick(u64 *tick) {
     if (s_fail_rtc) return -1;
     if (!tick) return -1;
     *tick = s_simulated_tick;
+    return 0;
+}
+
+#define MAX_MOCK_MODULES 16
+static SceKernelModuleInfo s_mock_modules[MAX_MOCK_MODULES];
+static int s_mock_module_count = 0;
+
+void mock_set_active_modules(const SceKernelModuleInfo *modules, int count) {
+    if (!modules || count <= 0) {
+        mock_reset_active_modules();
+        return;
+    }
+    s_mock_module_count = (count < MAX_MOCK_MODULES) ? count : MAX_MOCK_MODULES;
+    for (int i = 0; i < s_mock_module_count; i++) {
+        memcpy(&s_mock_modules[i], &modules[i], sizeof(SceKernelModuleInfo));
+    }
+}
+
+void mock_reset_active_modules(void) {
+    s_mock_module_count = 0;
+    memset(s_mock_modules, 0, sizeof(s_mock_modules));
+}
+
+int sceKernelGetModuleIdList(SceUID *readbuf, int readbufsize, int *idcount) {
+    if (!readbuf || !idcount || readbufsize < (int)sizeof(SceUID)) return -1;
+    int max_can_fit = readbufsize / (int)sizeof(SceUID);
+    int count = (s_mock_module_count < max_can_fit) ? s_mock_module_count : max_can_fit;
+    for (int i = 0; i < count; i++) {
+        readbuf[i] = (SceUID)(i + 1);
+    }
+    *idcount = count;
+    return 0;
+}
+
+int sceKernelQueryModuleInfo(SceUID modid, SceKernelModuleInfo *info) {
+    if (!info) return -1;
+    int idx = (int)modid - 1;
+    if (idx < 0 || idx >= s_mock_module_count) return -1;
+    memcpy(info, &s_mock_modules[idx], sizeof(SceKernelModuleInfo));
     return 0;
 }

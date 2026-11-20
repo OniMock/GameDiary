@@ -68,6 +68,24 @@ typedef struct {
     int dummy;
 } SceIoDirent;
 
+typedef struct {
+    SceSize size;
+    char name[28];
+    u16 attribute;
+    u8 version[2];
+    u32 text_addr;
+    u32 text_size;
+    u32 data_size;
+    u32 bss_size;
+    u32 nsegment;
+    u32 segmentaddr[4];
+    u32 segmentsize[4];
+    u32 entry_addr;
+    u32 gp_value;
+    u32 text_addr_align;
+    u32 data_addr_align;
+} SceKernelModuleInfo;
+
 /* Mock PSP Kernel Functions */
 SceUID sceIoOpen(const char *file, int flags, SceMode mode);
 int    sceIoClose(SceUID fd);
@@ -83,8 +101,12 @@ SceUID sceIoDopen(const char *dirname);
 int    sceIoDread(SceUID fd, SceIoDirent *dir);
 int    sceIoDclose(SceUID fd);
 int    sceRtcGetCurrentTick(u64 *tick);
+int    sceKernelGetModuleIdList(SceUID *readbuf, int readbufsize, int *idcount);
+int    sceKernelQueryModuleInfo(SceUID modid, SceKernelModuleInfo *info);
 
 /* Mock Testing & Failure Injection API */
+void   mock_set_active_modules(const SceKernelModuleInfo *modules, int count);
+void   mock_reset_active_modules(void);
 void   mock_vfs_reset(void);
 int    mock_vfs_write_file(const char *path, const void *data, size_t size);
 int    mock_vfs_read_file(const char *path, void *data, size_t max_size, size_t *out_size);

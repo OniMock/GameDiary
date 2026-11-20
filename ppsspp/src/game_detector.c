@@ -224,38 +224,237 @@ int game_detector_identify_from_pbp(const char *pbp_path, DetectedGameInfo *out_
     out_info->found_pbp_path[sizeof(out_info->found_pbp_path) - 1] = '\0';
     out_info->icon0_offset = icon0_ofs;
     out_info->icon0_size = (icon1_ofs >= icon0_ofs) ? (icon1_ofs - icon0_ofs) : 0;
+    out_info->is_homebrew = 1;
 
     return GDIARY_OK;
+}
+
+int game_detector_get_active_module(char *out_name, size_t max_len, u32 *out_text_addr, u32 *out_text_size) {
+    if (!out_name || max_len == 0) return GDIARY_ERR_INVALID_ARG;
+    out_name[0] = '\0';
+    if (out_text_addr) *out_text_addr = 0;
+    if (out_text_size) *out_text_size = 0;
+
+    SceUID mod_ids[16];
+    int mod_count = 0;
+    int res = sceKernelGetModuleIdList(mod_ids, sizeof(mod_ids), &mod_count);
+    if (res < 0 || mod_count <= 0) {
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    u32 max_size = 0;
+    int found_idx = -1;
+    SceKernelModuleInfo best_info;
+    memset(&best_info, 0, sizeof(best_info));
+
+    for (int i = 0; i < mod_count && i < 16; i++) {
+        SceKernelModuleInfo minfo;
+        memset(&minfo, 0, sizeof(minfo));
+        minfo.size = sizeof(minfo);
+        if (sceKernelQueryModuleInfo(mod_ids[i], &minfo) == 0) {
+            /* Skip self-plugin and known kernel/system modules */
+            if (strcmp(minfo.name, "GameDiaryPPSSPP") == 0 ||
+                strcmp(minfo.name, "GameDiary") == 0 ||
+                strncmp(minfo.name, "sce", 3) == 0) {
+                continue;
+            }
+
+            /* Main user game module is in user space (>= 0x08800000) and has text code */
+            if (minfo.text_size > max_size) {
+                max_size = minfo.text_size;
+                found_idx = i;
+                memcpy(&best_info, &minfo, sizeof(best_info));
+            }
+        }
+    }
+
+    if (found_idx >= 0) {
+        strncpy(out_name, best_info.name, max_len - 1);
+        out_name[max_len - 1] = '\0';
+        if (out_text_addr) *out_text_addr = best_info.text_addr;
+        if (out_text_size) *out_text_size = best_info.text_size;
+        return GDIARY_OK;
+    }
+
+    return GDIARY_ERR_NOT_FOUND;
+}
+
+int game_detector_check_pbp_correlation(const char *pbp_path, const char *active_mod_name, u32 *out_elf_crc32) {
+    if (out_elf_crc32) *out_elf_crc32 = 0;
+    if (!pbp_path) return GDIARY_ERR_INVALID_ARG;
+
+    SceUID fd = sceIoOpen(pbp_path, PSP_O_RDONLY, 0777);
+    if (fd < 0) return GDIARY_ERR_NOT_FOUND;
+
+    u8 header[40];
+    if (sceIoRead(fd, header, 40) != 40) {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    if (header[0] != 0x00 || header[1] != 'P' || header[2] != 'B' || header[3] != 'P') {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    u32 elf_ofs  = get_le32(&header[32]);
+    u32 psar_ofs = get_le32(&header[36]);
+
+    if (elf_ofs < 40 || psar_ofs <= elf_ofs) {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    u32 elf_size = psar_ofs - elf_ofs;
+    if (sceIoLseek(fd, elf_ofs, PSP_SEEK_SET) < 0) {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    /* Read first 1KB of ELF for magic and sample CRC32 */
+    u8 sample_buf[1024];
+    int sample_rd = sceIoRead(fd, sample_buf, sizeof(sample_buf));
+    if (sample_rd < 4) {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    /* Valid PSP executables start with \x7fELF (pure ELF) or ~PSP (packed PRX) or \0PBP */
+    int valid_elf_magic = (memcmp(sample_buf, "\x7f" "ELF", 4) == 0 ||
+                           memcmp(sample_buf, "~PSP", 4) == 0 ||
+                           memcmp(sample_buf, "\0PBP", 4) == 0);
+    if (!valid_elf_magic) {
+        sceIoClose(fd);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    if (out_elf_crc32) {
+        *out_elf_crc32 = crc32_le(0, sample_buf, (size_t)sample_rd);
+    }
+
+    /* If no active module name to correlate, return GDIARY_OK (ELF is valid) */
+    if (!active_mod_name || active_mod_name[0] == '\0') {
+        sceIoClose(fd);
+        return GDIARY_OK;
+    }
+
+    /* Search for module name in DATA.PSP (chunks of 4096 bytes with 64-byte overlap) */
+    size_t name_len = strlen(active_mod_name);
+    if (name_len > 27) name_len = 27;
+
+    sceIoLseek(fd, elf_ofs, PSP_SEEK_SET);
+    static u8 s_chunk[16384];
+    u32 total_scanned = 0;
+    u32 max_scan = (elf_size < (8 * 1024 * 1024)) ? elf_size : (8 * 1024 * 1024);
+    int matched = 0;
+
+    while (total_scanned < max_scan) {
+        u32 to_read = (max_scan - total_scanned > sizeof(s_chunk)) ? sizeof(s_chunk) : (max_scan - total_scanned);
+        int bytes = sceIoRead(fd, s_chunk, to_read);
+        if (bytes <= 0) break;
+
+        for (int i = 0; i <= (int)(bytes - name_len); i++) {
+            if (memcmp(&s_chunk[i], active_mod_name, name_len) == 0 &&
+                (i + (int)name_len >= bytes || s_chunk[i + name_len] == '\0')) {
+                matched = 1;
+                break;
+            }
+        }
+        if (matched) break;
+
+        total_scanned += bytes;
+        if (total_scanned < max_scan && bytes > 64) {
+            total_scanned -= 64;
+            sceIoLseek(fd, elf_ofs + total_scanned, PSP_SEEK_SET);
+        }
+    }
+
+    sceIoClose(fd);
+    return matched ? GDIARY_OK : GDIARY_ERR_NOT_FOUND;
+}
+
+#define MAX_PBP_CANDIDATES 16
+
+typedef struct {
+    char path[256];
+    u32  file_size;
+    u32  elf_sample_crc32;
+    int  has_exact_module_match;
+    int  is_eboot;
+    DetectedGameInfo info;
+} PbpCandidate;
+
+static int is_candidate_already_added(const PbpCandidate *cands, int count, const char *path) {
+    for (int i = 0; i < count; i++) {
+        if (strcmp(cands[i].path, path) == 0) return 1;
+    }
+    return 0;
+}
+
+static void add_pbp_candidate(PbpCandidate *cands, int *count, const char *path, const char *active_mod) {
+    if (*count >= MAX_PBP_CANDIDATES) return;
+    if (is_candidate_already_added(cands, *count, path)) return;
+
+    SceIoStat stat;
+    memset(&stat, 0, sizeof(stat));
+    if (sceIoGetstat(path, &stat) < 0 || stat.st_size < 40) return;
+
+    DetectedGameInfo cand_info;
+    if (game_detector_identify_from_pbp(path, &cand_info) != GDIARY_OK || !cand_info.is_identified) {
+        return;
+    }
+
+    u32 sample_crc = 0;
+    int corr_res = game_detector_check_pbp_correlation(path, active_mod, &sample_crc);
+
+    PbpCandidate *c = &cands[*count];
+    strncpy(c->path, path, sizeof(c->path) - 1);
+    c->path[sizeof(c->path) - 1] = '\0';
+    c->file_size = (u32)stat.st_size;
+    c->elf_sample_crc32 = sample_crc;
+    c->has_exact_module_match = (corr_res == GDIARY_OK && active_mod && active_mod[0] != '\0');
+    c->is_eboot = (strstr(path, "EBOOT.PBP") != NULL || strstr(path, "eboot.pbp") != NULL);
+    memcpy(&c->info, &cand_info, sizeof(DetectedGameInfo));
+    c->info.pbp_file_size = c->file_size;
+
+    (*count)++;
 }
 
 int game_detector_probe_active_pbp(DetectedGameInfo *out_info) {
     if (!out_info) return GDIARY_ERR_INVALID_ARG;
 
-    /* 1. Try explicit conventional candidate paths */
-    static const char *CANDIDATE_PATHS[] = {
+    /* 1. Identify active user module in memory */
+    char active_mod[32];
+    u32 act_addr = 0;
+    u32 act_size = 0;
+    int has_module = (game_detector_get_active_module(active_mod, sizeof(active_mod), &act_addr, &act_size) == GDIARY_OK);
+
+    /* 2. Self-exclusion: If active module is GameDiary itself, bypass */
+    if (has_module && (strcmp(active_mod, "GameDiaryPPSSPP") == 0 || strcmp(active_mod, "GameDiary") == 0)) {
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    PbpCandidate candidates[MAX_PBP_CANDIDATES];
+    int cand_count = 0;
+
+    /* 3. Probe conventional candidates */
+    static const char *EXPLICIT_PATHS[] = {
         "umd0:/EBOOT.PBP",   /* PPSSPP 1.20.4 external homebrew mount */
         "host0:/EBOOT.PBP",  /* PPSSPP upstream external homebrew mount */
-        "EBOOT.PBP",         /* Current working directory (cwd) */
+        "EBOOT.PBP",         /* Current working directory */
         NULL
     };
 
-    for (int i = 0; CANDIDATE_PATHS[i] != NULL; i++) {
-        const char *cand = CANDIDATE_PATHS[i];
-        SceIoStat stat;
-        memset(&stat, 0, sizeof(stat));
-        if (sceIoGetstat(cand, &stat) >= 0) {
-            if (game_detector_identify_from_pbp(cand, out_info) == GDIARY_OK && out_info->is_identified) {
-                out_info->pbp_file_size = (u32)stat.st_size;
-                return GDIARY_OK;
-            }
-        }
+    for (int i = 0; EXPLICIT_PATHS[i] != NULL; i++) {
+        add_pbp_candidate(candidates, &cand_count, EXPLICIT_PATHS[i], has_module ? active_mod : NULL);
     }
 
-    /* 2. Directory enumeration fallback if named differently (e.g. game.pbp, prince.pbp) */
+    /* 4. Directory enumeration */
     static const char *DIR_CANDIDATES[] = {
         "umd0:/",
         "host0:/",
         "",
+        "ms0:/PSP/GAME/",
         NULL
     };
 
@@ -268,29 +467,139 @@ int game_detector_probe_active_pbp(DetectedGameInfo *out_info) {
         memset(&entry, 0, sizeof(entry));
         while (sceIoDread(dfd, &entry) > 0) {
             size_t name_len = strlen(entry.d_name);
-            if (name_len > 4) {
-                const char *ext = &entry.d_name[name_len - 4];
-                if (strcasecmp(ext, ".pbp") == 0) {
-                    char full_pbp[256];
-                    if (dir_path[0] != '\0') {
-                        snprintf(full_pbp, sizeof(full_pbp), "%s%s", dir_path, entry.d_name);
-                    } else {
-                        snprintf(full_pbp, sizeof(full_pbp), "%s", entry.d_name);
-                    }
-
-                    if (game_detector_identify_from_pbp(full_pbp, out_info) == GDIARY_OK && out_info->is_identified) {
-                        out_info->pbp_file_size = (u32)entry.d_stat.st_size;
-                        sceIoDclose(dfd);
-                        return GDIARY_OK;
-                    }
+            if (name_len > 4 && strcasecmp(&entry.d_name[name_len - 4], ".pbp") == 0) {
+                char full_pbp[256];
+                if (dir_path[0] != '\0') {
+                    snprintf(full_pbp, sizeof(full_pbp), "%s%s", dir_path, entry.d_name);
+                } else {
+                    snprintf(full_pbp, sizeof(full_pbp), "%s", entry.d_name);
                 }
+                add_pbp_candidate(candidates, &cand_count, full_pbp, has_module ? active_mod : NULL);
+            } else if (strcmp(dir_path, "ms0:/PSP/GAME/") == 0 && entry.d_name[0] != '.') {
+                /* Check EBOOT.PBP in subdirectories of ms0:/PSP/GAME/ */
+                char sub_eboot[512];
+                snprintf(sub_eboot, sizeof(sub_eboot), "ms0:/PSP/GAME/%s/EBOOT.PBP", entry.d_name);
+                add_pbp_candidate(candidates, &cand_count, sub_eboot, has_module ? active_mod : NULL);
             }
             memset(&entry, 0, sizeof(entry));
         }
         sceIoDclose(dfd);
     }
 
-    return GDIARY_ERR_NOT_FOUND;
+    /* 5. Deterministic Selection & Ambiguity Resolution */
+    if (cand_count == 0) {
+        /* Fallback: bare ELF without PBP container if active module exists */
+        if (has_module && active_mod[0] != '\0') {
+            memset(out_info, 0, sizeof(DetectedGameInfo));
+            strncpy(out_info->game_title, active_mod, sizeof(out_info->game_title) - 1);
+            strncpy(out_info->raw_game_id, "UNKNOWN-00000", sizeof(out_info->raw_game_id) - 1);
+            game_detector_generate_homebrew_id(active_mod, out_info->game_id, sizeof(out_info->game_id));
+            out_info->game_uid = game_detector_calc_uid(out_info->game_id);
+            strncpy(out_info->category, "MG", sizeof(out_info->category) - 1);
+            out_info->is_homebrew = 1;
+            out_info->is_identified = 1;
+            strncpy(out_info->active_module_name, active_mod, sizeof(out_info->active_module_name) - 1);
+            out_info->active_module_text_size = act_size;
+            snprintf(out_info->journal_path, sizeof(out_info->journal_path),
+                     "ms0:/PSP/COMMON/GameDiary/db/journals/jrn_%s.dat", out_info->game_id);
+            return GDIARY_OK;
+        }
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    int selected_idx = 0;
+
+    if (cand_count > 1) {
+        /* Check how many candidates matched active module */
+        int match_indices[MAX_PBP_CANDIDATES];
+        int match_count = 0;
+        for (int i = 0; i < cand_count; i++) {
+            if (candidates[i].has_exact_module_match) {
+                match_indices[match_count++] = i;
+            }
+        }
+
+        int pool_indices[MAX_PBP_CANDIDATES];
+        int pool_count = 0;
+
+        if (match_count == 1) {
+            /* Exactly one PBP matched the active running module ELF */
+            selected_idx = match_indices[0];
+            pool_count = 1;
+            pool_indices[0] = selected_idx;
+        } else if (match_count > 1) {
+            /* Multiple candidates matched active module */
+            pool_count = match_count;
+            for (int i = 0; i < match_count; i++) pool_indices[i] = match_indices[i];
+        } else {
+            /* No candidate explicitly matched active module */
+            pool_count = cand_count;
+            for (int i = 0; i < cand_count; i++) pool_indices[i] = i;
+        }
+
+        if (pool_count > 1) {
+            /* Check if ALL candidates in pool are genuinely identical (same binary AND same metadata) */
+            int all_identical = 1;
+            PbpCandidate *first = &candidates[pool_indices[0]];
+            for (int i = 1; i < pool_count; i++) {
+                PbpCandidate *other = &candidates[pool_indices[i]];
+                if (first->file_size != other->file_size ||
+                    first->elf_sample_crc32 != other->elf_sample_crc32 ||
+                    strcmp(first->info.game_id, other->info.game_id) != 0 ||
+                    strcmp(first->info.game_title, other->info.game_title) != 0 ||
+                    strcmp(first->info.category, other->info.category) != 0 ||
+                    first->info.game_uid != other->info.game_uid) {
+                    all_identical = 0;
+                    break;
+                }
+            }
+
+            if (all_identical) {
+                /* All candidates represent the exact same game!
+                 * Prefer ms0:/PSP/GAME/... if present (canonical storage path),
+                 * otherwise prefer EBOOT.PBP on umd0:/host0: */
+                selected_idx = pool_indices[0];
+                for (int i = 0; i < pool_count; i++) {
+                    if (strncmp(candidates[pool_indices[i]].path, "ms0:", 4) == 0) {
+                        selected_idx = pool_indices[i];
+                        break;
+                    }
+                }
+                if (strncmp(candidates[selected_idx].path, "ms0:", 4) != 0) {
+                    for (int i = 0; i < pool_count; i++) {
+                        if (candidates[pool_indices[i]].is_eboot) {
+                            selected_idx = pool_indices[i];
+                            break;
+                        }
+                    }
+                }
+            } else {
+                /* Multiple distinct candidates! Genuine ambiguity that CANNOT be resolved safely.
+                 * Do NOT arbitrarily pick a winner. Mark ambiguous and abort identification. */
+                memset(out_info, 0, sizeof(DetectedGameInfo));
+                out_info->is_ambiguous = 1;
+                out_info->is_identified = 0;
+                out_info->is_homebrew = 1;
+                if (has_module) {
+                    strncpy(out_info->active_module_name, active_mod, sizeof(out_info->active_module_name) - 1);
+                    out_info->active_module_text_size = act_size;
+                }
+                return GDIARY_OK;
+            }
+        }
+    }
+
+    PbpCandidate *winner = &candidates[selected_idx];
+    memcpy(out_info, &winner->info, sizeof(DetectedGameInfo));
+    out_info->is_homebrew = 1;
+    out_info->is_identified = 1;
+    out_info->is_ambiguous = 0;
+    if (has_module) {
+        strncpy(out_info->active_module_name, active_mod, sizeof(out_info->active_module_name) - 1);
+        out_info->active_module_text_size = act_size;
+    }
+
+    return GDIARY_OK;
 }
 
 int game_detector_identify_from_file(const char *sfo_path, DetectedGameInfo *out_info) {
@@ -302,7 +611,7 @@ int game_detector_identify_from_file(const char *sfo_path, DetectedGameInfo *out
         /* If caller passed default NULL (disc0), attempt active PBP probe for Homebrew */
         if (!sfo_path) {
             int pbp_res = game_detector_probe_active_pbp(out_info);
-            if (pbp_res == GDIARY_OK && out_info->is_identified) {
+            if (pbp_res == GDIARY_OK && (out_info->is_identified || out_info->is_ambiguous)) {
                 return GDIARY_OK;
             }
         }
@@ -326,5 +635,9 @@ int game_detector_identify_from_file(const char *sfo_path, DetectedGameInfo *out
         return GDIARY_ERR_CORRUPT;
     }
 
-    return game_detector_identify_from_memory(header_buf, (size_t)bytes_read, out_info);
+    int res = game_detector_identify_from_memory(header_buf, (size_t)bytes_read, out_info);
+    if (res == GDIARY_OK) {
+        out_info->is_homebrew = 0;
+    }
+    return res;
 }

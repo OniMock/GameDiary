@@ -29,6 +29,10 @@ typedef struct {
     u32  pbp_file_size;
     u32  icon0_offset;
     u32  icon0_size;
+    int  is_homebrew;                      /* 1 if homebrew, 0 if disc0 */
+    int  is_ambiguous;                     /* 1 if multiple distinct candidates matched */
+    char active_module_name[32];           /* Correlated active PSP module name (e.g. "SDL App") */
+    u32  active_module_text_size;          /* Active module text size */
 } DetectedGameInfo;
 
 void game_detector_init(void);
@@ -39,8 +43,14 @@ int  game_detector_identify_from_file(const char *sfo_path, DetectedGameInfo *ou
 /* Parse game metadata from a PBP container file path */
 int  game_detector_identify_from_pbp(const char *pbp_path, DetectedGameInfo *out_info);
 
-/* Probe virtual mounts (umd0:, host0:, cwd) to identify active PBP */
+/* Probe virtual mounts (umd0:, host0:, cwd, ms0:) to identify active PBP */
 int  game_detector_probe_active_pbp(DetectedGameInfo *out_info);
+
+/* Retrieve currently active main user module from PSP kernel */
+int  game_detector_get_active_module(char *out_name, size_t max_len, u32 *out_text_addr, u32 *out_text_size);
+
+/* Correlate PBP container's DATA.PSP with target module name */
+int  game_detector_check_pbp_correlation(const char *pbp_path, const char *active_mod_name, u32 *out_elf_crc32);
 
 /* Parity with GameDiary PSP (src/plugin/metadata_repository.c) */
 int  game_detector_is_sony_region_prefix(const char *id);
