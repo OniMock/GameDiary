@@ -38,6 +38,17 @@ typedef struct {
     u32 paired_sessions_crc; /* reserved[1] */
 } __attribute__((packed, aligned(4))) RecGameHeader;
 
+static u32 calculate_generic_checksum(const void *data, size_t len, size_t skip_offset) {
+    const u8 *bytes = (const u8 *)data;
+    u32 hash = 0x811c9dc5; /* FNV-1a 32-bit offset basis */
+    for (size_t i = 0; i < len; ++i) {
+        if (i >= skip_offset && i < skip_offset + 4) continue;
+        hash ^= bytes[i];
+        hash *= 0x01000193; /* FNV prime */
+    }
+    return hash;
+}
+
 static u32 calc_file_crc(const char *path, u32 *out_size) {
     if (out_size) *out_size = 0;
     SceUID fd = sceIoOpen(path, PSP_O_RDONLY, 0777);
@@ -133,7 +144,7 @@ static int do_clean_init(const char *games_path, const char *sessions_path, cons
     header.ready_flag = 0x444D4147;
     header.generation_id = 1;
     header.paired_sessions_crc = 0;
-    header.checksum = 0;
+    header.checksum = calculate_generic_checksum(&header, sizeof(header), offsetof(RecGameHeader, checksum));
 
     SceUID gfd = sceIoOpen(games_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
     if (gfd < 0) return GDIARY_ERR_IO;
@@ -197,9 +208,16 @@ int recovery_manager_check_and_recover(const char *db_dir,
                     if (has_legit && sess_crc != g_header.paired_sessions_crc) {
                         /* Update paired_sessions_crc in games.dat header */
                         g_header.paired_sessions_crc = sess_crc;
+                        g_header.checksum = calculate_generic_checksum(&g_header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
                         SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
                         if (gwfd >= 0) {
+                            sceIoLseek(gwfd, 0, PSP_SEEK_SET);
                             sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
+                            SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
+                            if (fsz > (SceOff)sizeof(RecGameHeader)) {
+                                sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
+                                sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
+                            }
                             sceIoClose(gwfd);
                             sceIoSync("ms0:", 0);
                         }

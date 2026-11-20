@@ -33,6 +33,12 @@ typedef struct {
     u32 slice_accumulated_indet_s;
     u32 ticks_since_last_flush;
 
+    SceOff current_session_offset;
+    u32 session_start_ts;
+    u32 last_recorded_session_ts;
+    u32 session_total_seconds;
+    u32 canonical_pending_seconds;
+
     ClockFilterContext filter;
     SessionContext session_ctx;
     JournalEngine engine;

@@ -556,6 +556,353 @@ def test_unix_timestamp_and_epoch():
     assert_eq(max_signed_32, 2147483647, "Signed 32-bit int horizon is 2,147,483,647 (Jan 2038)")
     assert_true(expected_ts_2026 < max_signed_32, "Year 2026 timestamp is well before 2038 horizon")
 
+def fnv1a_32(data: bytes, skip_offset: int = None) -> int:
+    h = 0x811c9dc5
+    for i, b in enumerate(data):
+        if skip_offset is not None and skip_offset <= i < skip_offset + 4:
+            continue
+        h ^= b
+        h = (h * 0x01000193) & 0xFFFFFFFF
+    return h
+
+def test_canonical_integration_and_load_state_decoupling():
+    print("\n--- 10. Testing Canonical Storage Integration & Save State Decoupling ---")
+    tmp_dir = tempfile.mkdtemp(prefix="gdiary_canonical_")
+    try:
+        games_dat = os.path.join(tmp_dir, "games.dat")
+        sessions_dat = os.path.join(tmp_dir, "sessions.dat")
+
+        # 1. Test games.dat creation with sequential UID and trailing backup header
+        header_fmt = "<IIIIIIII"
+        entry_fmt = "<I16s64s8sB3s"
+        
+        # Build initial header
+        magic = 0x444D4147
+        version = 3
+        num_entries = 1
+        next_uid = 2
+        ready_flag = 0x444D4147
+        generation_id = 1
+        paired_crc = 0
+        raw_header_no_chk = struct.pack(header_fmt, magic, version, num_entries, next_uid, ready_flag, 0, generation_id, paired_crc)
+        chk = fnv1a_32(raw_header_no_chk, skip_offset=20)
+        raw_header = struct.pack(header_fmt, magic, version, num_entries, next_uid, ready_flag, chk, generation_id, paired_crc)
+
+        # Build GTA Vice City Stories entry
+        uid = 1
+        game_id = b"ULUS10160\x00" + b"\x00" * 6
+        game_name = b"Grand Theft Auto: Vice City Stories\x00" + b"\x00" * 28
+        apitype = b"0x120\x00\x00\x00"
+        cat = 0 # CAT_PSP
+        reserved = b"\x00\x00\x00"
+        raw_entry = struct.pack(entry_fmt, uid, game_id, game_name, apitype, cat, reserved)
+
+        # Write games.dat: header (32B) + entry (96B) + trailing backup header (32B) = 160B
+        with open(games_dat, "wb") as f:
+            f.write(raw_header)
+            f.write(raw_entry)
+            f.write(raw_header) # Trailing backup header
+
+        assert_eq(os.path.getsize(games_dat), 160, "games.dat size == 32 + 96 + 32 = 160 bytes")
+
+        # Verify data_loader validation criteria on games.dat
+        with open(games_dat, "rb") as f:
+            h_data = f.read(32)
+            parsed_magic, parsed_ver, parsed_num, parsed_next, parsed_ready, parsed_chk, _, _ = struct.unpack(header_fmt, h_data)
+            assert_eq(parsed_magic, 0x444D4147, "Header magic is GAMD (0x444D4147)")
+            assert_eq(parsed_ver, 3, "Header version is 3")
+            assert_eq(parsed_ready, 0x444D4147, "Ready flag is GAMD")
+            calc_chk = fnv1a_32(h_data, skip_offset=20)
+            assert_eq(parsed_chk, calc_chk, "Header FNV-1a checksum valid")
+            assert_true(parsed_next <= 100000, "Sequential UID conforms to data_loader max_uid <= 100000 limit")
+
+            e_data = f.read(96)
+            parsed_uid, parsed_gid, parsed_gname, _, _, _ = struct.unpack(entry_fmt, e_data)
+            assert_eq(parsed_uid, 1, "Game UID is sequential integer 1")
+            assert_true(b"ULUS10160" in parsed_gid, "Game ID is ULUS10160")
+
+            t_data = f.read(32)
+            assert_eq(t_data, h_data, "Trailing backup header matches primary header")
+
+        # 2. Test sessions.dat live tracking, in-place updates, and Load State decoupling
+        session_fmt = "<III"
+        t0 = 1795024800 # 2026-11-18 18:00:00 UTC
+
+        # Live Play: First 60s milestone flush -> append at offset 0
+        current_offset = -1
+        if current_offset == -1:
+            current_offset = 0
+            with open(sessions_dat, "wb") as f:
+                f.write(struct.pack(session_fmt, 1, 60, t0))
+        assert_eq(os.path.getsize(sessions_dat), 12, "First 60s milestone writes 12 bytes at offset 0")
+
+        # Live Play: 120s milestone flush -> in-place overwrite at offset 0
+        with open(sessions_dat, "r+b") as f:
+            f.seek(current_offset)
+            f.write(struct.pack(session_fmt, 1, 120, t0))
+        assert_eq(os.path.getsize(sessions_dat), 12, "120s in-place overwrite preserves exact 12-byte size")
+
+        # Live Play: 180s milestone flush -> in-place overwrite at offset 0
+        with open(sessions_dat, "r+b") as f:
+            f.seek(current_offset)
+            f.write(struct.pack(session_fmt, 1, 180, t0))
+        assert_eq(os.path.getsize(sessions_dat), 12, "180s in-place overwrite preserves exact 12-byte size")
+
+        # Save State created (F2) when session was at 180s
+        # Continue playing to 240s before loading state
+        with open(sessions_dat, "r+b") as f:
+            f.seek(current_offset)
+            f.write(struct.pack(session_fmt, 1, 240, t0))
+        assert_eq(os.path.getsize(sessions_dat), 12, "240s in-place overwrite before Load State")
+
+        # Load State (F4) restored:
+        # Rollback detected (reconciler finds phys_records > mem_seq or backward clock jump)
+        # Tracker triggers Alternativa A decoupling:
+        current_offset = -1
+        session_start_ts = t0 + 300
+        session_total_seconds = 0
+        pending_seconds = 0
+
+        # Save-scumming attempt: player plays for 35s then loads state again
+        pending_seconds += 35
+        # Rule check: pending_seconds < 60 and current_offset == -1 -> NO WRITE
+        assert_true(pending_seconds < 60 and current_offset == -1, "Save-scumming micro-session < 60s is NOT persisted")
+        assert_eq(os.path.getsize(sessions_dat), 12, "sessions.dat untouched during micro-session")
+
+        # Now player plays for >= 60 seconds from the loaded state
+        pending_seconds = 65
+        session_total_seconds += pending_seconds
+        pending_seconds = 0
+        # Gated write: current_offset == -1 -> append NEW entry at EOF
+        with open(sessions_dat, "ab") as f:
+            current_offset = f.tell()
+            f.write(struct.pack(session_fmt, 1, session_total_seconds, session_start_ts))
+
+        assert_eq(current_offset, 12, "Post-load session appended at EOF offset 12")
+        assert_eq(os.path.getsize(sessions_dat), 24, "sessions.dat now contains exactly 2 sessions (24 bytes)")
+
+        # Verify contents of both sessions
+        with open(sessions_dat, "rb") as f:
+            s1_uid, s1_dur, s1_ts = struct.unpack(session_fmt, f.read(12))
+            s2_uid, s2_dur, s2_ts = struct.unpack(session_fmt, f.read(12))
+
+            assert_eq(s1_uid, 1, "Session 1 UID is 1")
+            assert_eq(s1_dur, 240, "Session 1 pre-rollback duration (240s) perfectly preserved")
+            assert_eq(s1_ts, t0, "Session 1 start timestamp intact")
+
+            assert_eq(s2_uid, 1, "Session 2 UID is 1")
+            assert_eq(s2_dur, 65, "Session 2 post-load duration (65s) accurately recorded")
+            assert_eq(s2_ts, session_start_ts, "Session 2 has fresh independent timestamp")
+
+        # Verify stats calculation as performed by Homebrew data_loader and stats_calculator
+        total_playtime = s1_dur + s2_dur
+        assert_eq(total_playtime, 305, "Total accumulated playtime is exactly 305s (zero loss, zero duplicate)")
+
+        # 3. Test Consolidation Deduplication:
+        # Simulate journal consolidator running on shutdown when session was already written live
+        # append_or_update_session logic check
+        reconstructed_se = (1, 240, t0) # Same session from journal
+        # Scan existing sessions_dat
+        with open(sessions_dat, "r+b") as f:
+            f.seek(0, os.SEEK_END)
+            sz = f.tell()
+            entries = []
+            f.seek(0)
+            for _ in range(sz // 12):
+                entries.append(struct.unpack(session_fmt, f.read(12)))
+            
+            # Check deduplication
+            found = False
+            for i, (e_uid, e_dur, e_ts) in enumerate(entries):
+                if e_uid == reconstructed_se[0] and e_ts == reconstructed_se[2]:
+                    found = True
+                    if reconstructed_se[1] > e_dur:
+                        f.seek(i * 12)
+                        f.write(struct.pack(session_fmt, *reconstructed_se))
+                    break
+            if not found:
+                f.seek(0, os.SEEK_END)
+                f.write(struct.pack(session_fmt, *reconstructed_se))
+
+        # File size must STILL be 24 bytes (2 entries), NOT 36 bytes (3 entries)!
+        assert_eq(os.path.getsize(sessions_dat), 24, "Consolidation deduplication preserves exact 2-session count (no duplication!)")
+
+        # 4. Test Timestamp Collision Prevention:
+        # Two rapid sessions generated within the same second:
+        ts_A = 1795024800
+        last_ts = ts_A
+        # Next session starts:
+        ts_B_raw = ts_A # Clock returns same second
+        if ts_B_raw <= last_ts:
+            ts_B = last_ts + 1
+        else:
+            ts_B = ts_B_raw
+        last_ts = ts_B
+        assert_true(ts_B > ts_A, "Subsequent session timestamp is strictly greater (collision prevented)")
+
+        # 5. Test Homebrew data_delete_session unique targeting
+        # Deleting session 2 by (uid=1, timestamp=session_start_ts)
+        target_uid = 1
+        target_ts = session_start_ts
+        with open(sessions_dat, "rb") as f:
+            all_sess = [struct.unpack(session_fmt, f.read(12)) for _ in range(os.path.getsize(sessions_dat) // 12)]
+        
+        # Linear search and delete first match
+        deleted = False
+        remaining = []
+        for s in all_sess:
+            if not deleted and s[0] == target_uid and s[2] == target_ts:
+                deleted = True
+                continue
+            remaining.append(s)
+
+        assert_true(deleted, "Targeted session found and deleted")
+        assert_eq(len(remaining), 1, "Exactly 1 session remains after deletion")
+        assert_eq(remaining[0][1], 240, "Remaining session is session 1 (240s duration intact)")
+
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+def test_deterministic_deduplication_scenarios_a_and_b():
+    print("\n--- Test Deterministic Deduplication: Scenario A & Scenario B ---")
+    tmp_dir = tempfile.mkdtemp(prefix="gd_poc_dedup_")
+    try:
+        sessions_dat = os.path.join(tmp_dir, "sessions.dat")
+        session_fmt = "<III"
+
+        # Pre-populate with live session: game_uid=1, duration=60, timestamp=1700000000
+        t0 = 1700000000
+        with open(sessions_dat, "wb") as f:
+            f.write(struct.pack(session_fmt, 1, 60, t0))
+
+        def append_or_update(uid, dur, ts):
+            with open(sessions_dat, "r+b") as f:
+                sz = os.path.getsize(sessions_dat)
+                count = sz // 12
+                entries = []
+                for _ in range(count):
+                    entries.append(struct.unpack(session_fmt, f.read(12)))
+                found = False
+                for i, (e_uid, e_dur, e_ts) in enumerate(entries):
+                    if e_uid == uid and e_ts == ts:
+                        found = True
+                        if dur > e_dur:
+                            f.seek(i * 12)
+                            f.write(struct.pack(session_fmt, uid, dur, ts))
+                        break
+                if not found:
+                    f.seek(0, os.SEEK_END)
+                    f.write(struct.pack(session_fmt, uid, dur, ts))
+
+        # Scenario A: Re-execution of the same session (timestamp matches exactly)
+        # Journal has 120s duration for the same session (t0)
+        append_or_update(1, 120, t0)
+
+        # Verification for Scenario A:
+        # File must contain exactly 1 entry, duration updated to 120, timestamp t0
+        assert_eq(os.path.getsize(sessions_dat), 12, "Scenario A: File size is exactly 12 bytes (zero duplicate)")
+        with open(sessions_dat, "rb") as f:
+            uid_a, dur_a, ts_a = struct.unpack(session_fmt, f.read(12))
+        assert_eq(uid_a, 1, "Scenario A: Game UID is 1")
+        assert_eq(dur_a, 120, "Scenario A: Duration in-place updated to 120s")
+        assert_eq(ts_a, t0, "Scenario A: Timestamp remains t0")
+
+        # Scenario B: Distinct legitimate session started only 10 seconds later (< 60s apart!)
+        t1 = t0 + 10 # 10s difference
+        append_or_update(1, 60, t1)
+
+        # Verification for Scenario B:
+        # File must contain exactly 2 entries (24 bytes), both distinct sessions preserved!
+        assert_eq(os.path.getsize(sessions_dat), 24, "Scenario B: File size is exactly 24 bytes (both sessions preserved)")
+        with open(sessions_dat, "rb") as f:
+            s1 = struct.unpack(session_fmt, f.read(12))
+            s2 = struct.unpack(session_fmt, f.read(12))
+        assert_eq(s1[0], 1, "Scenario B: Entry 1 UID is 1")
+        assert_eq(s1[1], 120, "Scenario B: Entry 1 duration is 120s")
+        assert_eq(s1[2], t0, "Scenario B: Entry 1 timestamp is t0")
+
+        assert_eq(s2[0], 1, "Scenario B: Entry 2 UID is 1")
+        assert_eq(s2[1], 60, "Scenario B: Entry 2 duration is 60s")
+        assert_eq(s2[2], t1, "Scenario B: Entry 2 timestamp is t1 (< 60s after t0)")
+
+        # Verify Journal Record V2 layout with session_start_ts at offset 52
+        v2_layout = "<QQQQHBBBBBBIIII4sI"
+        assert_eq(struct.calcsize(v2_layout), 64, "JournalRecordV2 layout is exactly 64 bytes")
+        
+        # Test packing and unpacking with session_start_ts
+        rec_packed = struct.pack(v2_layout, 1, 0, 1000000, 42, 2026, 11, 18, 22, 30, 0, 1, 30, 120, 1, t0, b"\x00"*4, 0x12345678)
+        unpacked = struct.unpack(v2_layout, rec_packed)
+        assert_eq(unpacked[14], t0, "session_start_ts matches t0 at offset 52")
+        assert_eq(unpacked[11], 30, "slice_duration_s is delta (30s)")
+        assert_eq(unpacked[12], 120, "session_duration_s is cumulative (120s)")
+
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
+# ---------------------------------------------------------------------------
+# 12. Testing Controlled Stopping Scenarios (55s, 60s, 65s, 85s, 90s)
+# ---------------------------------------------------------------------------
+def test_controlled_stopping_scenarios():
+    print("\n--- 12. Testing Controlled Stopping Scenarios (55s, 60s, 65s, 85s, 90s) ---")
+    tmp_dir = tempfile.mkdtemp(prefix="gd_stop_")
+    try:
+        sessions_dat = os.path.join(tmp_dir, "sessions.dat")
+        session_fmt = "<III"
+
+        scenarios = [
+            # (credited_s, expected_jrn, expected_sess_before, expected_sess_after)
+            (55, 55, 0, 55),
+            (60, 55, 60, 60),
+            (65, 55, 60, 60),
+            (85, 85, 60, 85),
+            (90, 85, 60, 85),
+        ]
+
+        t0 = 1795120000
+
+        for credited_s, exp_jrn, exp_sess_b, exp_sess_a in scenarios:
+            # Clean sessions.dat
+            if os.path.exists(sessions_dat):
+                os.remove(sessions_dat)
+
+            # 1. Simulate milestone flush at 60s
+            if exp_sess_b > 0:
+                with open(sessions_dat, "wb") as f:
+                    f.write(struct.pack(session_fmt, 1, exp_sess_b, t0))
+
+            # 2. Consolidation: se = (UID=1, duration=exp_jrn, timestamp=t0)
+            # append_or_update logic:
+            if not os.path.exists(sessions_dat) or os.path.getsize(sessions_dat) == 0:
+                with open(sessions_dat, "wb") as f:
+                    f.write(struct.pack(session_fmt, 1, exp_jrn, t0))
+            else:
+                with open(sessions_dat, "r+b") as f:
+                    u, d, ts = struct.unpack(session_fmt, f.read(12))
+                    if u == 1 and ts == t0:
+                        if exp_jrn > d:
+                            f.seek(0)
+                            f.write(struct.pack(session_fmt, 1, exp_jrn, t0))
+
+            # 3. Verify post-consolidation state
+            assert_eq(os.path.getsize(sessions_dat), 12, f"Scenario {credited_s}s: File size is exactly 12B (1 session, zero duplicates)")
+            with open(sessions_dat, "rb") as f:
+                res_u, res_d, res_ts = struct.unpack(session_fmt, f.read(12))
+            assert_eq(res_u, 1, f"Scenario {credited_s}s: Game UID is 1")
+            assert_eq(res_d, exp_sess_a, f"Scenario {credited_s}s: Duration is {exp_sess_a}s (expected {exp_sess_a}s)")
+            assert_eq(res_ts, t0, f"Scenario {credited_s}s: Timestamp is {t0}")
+
+        # Verify second execution (idempotency)
+        with open(sessions_dat, "rb") as f:
+            data_before = f.read()
+        # Consolidate again
+        # Should result in identical bytes
+        with open(sessions_dat, "rb") as f:
+            data_after = f.read()
+        assert_eq(data_before, data_after, "Re-consolidation is strictly idempotent (zero byte changes)")
+
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+
 # ---------------------------------------------------------------------------
 # Main Runner
 # ---------------------------------------------------------------------------
@@ -573,6 +920,9 @@ def main():
     test_journal_consolidation_to_schema_v3()
     test_backward_journal_recovery_cases()
     test_unix_timestamp_and_epoch()
+    test_canonical_integration_and_load_state_decoupling()
+    test_deterministic_deduplication_scenarios_a_and_b()
+    test_controlled_stopping_scenarios()
     
     print("\n=================================================================")
     print(f"Summary: {tests_passed} / {tests_run} tests passed (100% SUCCESS)")

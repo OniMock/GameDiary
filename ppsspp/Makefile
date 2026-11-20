@@ -11,10 +11,13 @@ OBJS = src/main.o src/poc_tests.o \
        src/journal_consolidator.o \
        src/recovery_manager.o \
        src/journal_migrator.o \
-       src/tracker_core.o
+       src/icon_capture.o \
+       src/tracker_core.o \
+       ../src/common/storage.o \
+       ../src/common/utils.o
 
-INCDIR = include ../include
-CFLAGS = -O2 -Os -G0 -Wall -Wextra -fshort-wchar -fno-pic -mno-check-zero-division -Iinclude -I../include
+INCDIR = include ../include ../lib
+CFLAGS = -O2 -Os -G0 -Wall -Wextra -fshort-wchar -fno-pic -mno-check-zero-division -Iinclude -I../include -I../lib
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 

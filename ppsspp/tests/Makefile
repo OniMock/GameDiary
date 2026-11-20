@@ -1,5 +1,5 @@
 CC = gcc
-CFLAGS = -std=c99 -Wall -Wextra -DTESTING -I../include -I. -fprofile-arcs -ftest-coverage -g -O0
+CFLAGS = -std=c99 -Wall -Wextra -DTESTING -I./mock_include -I../include -I. -I../../include -I../../lib -fprofile-arcs -ftest-coverage -g -O0
 LDFLAGS = -fprofile-arcs -ftest-coverage
 
 SRCS = ../src/journal_serialization.c \
@@ -13,7 +13,10 @@ SRCS = ../src/journal_serialization.c \
        ../src/journal_consolidator.c \
        ../src/recovery_manager.c \
        ../src/journal_migrator.c \
+       ../src/icon_capture.c \
        ../src/tracker_core.c \
+       ../../src/common/storage.c \
+       ../../src/common/utils.c \
        mock_pspkernel.c \
        test_serialization.c \
        test_clock_filter.c \
@@ -26,6 +29,7 @@ SRCS = ../src/journal_serialization.c \
        test_journal_consolidator.c \
        test_recovery_manager.c \
        test_journal_migrator.c \
+       test_icon_capture.c \
        test_tracker_core.c \
        test_fuzzing.c \
        test_runner.c
@@ -54,6 +58,6 @@ coverage: test
 	lcov --list coverage_ppsspp.info --rc branch_coverage=1 || lcov --list coverage_ppsspp.info
 
 clean:
-	rm -rf $(TARGET) $(OBJS) *.gcno *.gcda ../src/*.gcno ../src/*.gcda coverage*.info coverage_html
+	rm -rf $(TARGET) $(OBJS) *.gcno *.gcda ../src/*.gcno ../src/*.gcda ../../src/common/*.gcno ../../src/common/*.gcda coverage*.info coverage_html
 
 .PHONY: all test coverage clean

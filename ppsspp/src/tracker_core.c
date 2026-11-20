@@ -10,8 +10,78 @@
 #include "journal_consolidator.h"
 #include "rollback_reconciler.h"
 #include "clock_provider.h"
+#include "common/storage.h"
+#include "common/utils.h"
+#include "common/models.h"
+#include "icon_capture.h"
 #include <string.h>
 #include <stdio.h>
+
+static u32 tracker_calendar_day(u32 ts) {
+    int local_offset = utils_get_timezone_offset_seconds();
+    return (ts + (u32)local_offset) / 86400U;
+}
+
+static int tracker_same_calendar_day(u32 ts_a, u32 ts_b) {
+    return tracker_calendar_day(ts_a) == tracker_calendar_day(ts_b);
+}
+
+static void tracker_core_on_game_detected(TrackerCore *core, const DetectedGameInfo *info) {
+    strncpy(core->current_disc_id, info->game_id, sizeof(core->current_disc_id) - 1);
+    core->is_game_active = 1;
+
+    /* Base storage path is parent of db_dir, i.e., ms0:/PSP/COMMON/GameDiary */
+    char base_storage_dir[160];
+    strncpy(base_storage_dir, core->db_dir, sizeof(base_storage_dir) - 1);
+    base_storage_dir[sizeof(base_storage_dir) - 1] = '\0';
+    char *last_slash = strrchr(base_storage_dir, '/');
+    if (last_slash && strcmp(last_slash, "/db") == 0) {
+        *last_slash = '\0';
+    }
+    storage_init(base_storage_dir);
+
+    GameMetadata meta;
+    memset(&meta, 0, sizeof(meta));
+    strncpy(meta.game_id, info->game_id, sizeof(meta.game_id) - 1);
+    strncpy(meta.game_name, info->game_title, sizeof(meta.game_name) - 1);
+    strncpy(meta.apitype_str, "0x120", sizeof(meta.apitype_str) - 1);
+    meta.category = CAT_PSP;
+    if (strcmp(info->category, "ME") == 0) {
+        meta.category = CAT_PS1;
+    } else if (strncmp(info->game_id, "HBX", 3) == 0 || strcmp(info->category, "MG") == 0 || strcmp(info->category, "MS") == 0) {
+        meta.category = CAT_HOMEBREW;
+    }
+    if (info->found_pbp_path[0] != '\0') {
+        strncpy(meta.file_path, info->found_pbp_path, sizeof(meta.file_path) - 1);
+    } else {
+        strncpy(meta.file_path, "disc0:/PSP_GAME/SYSDIR/BOOT.BIN", sizeof(meta.file_path) - 1);
+    }
+
+    u32 uid = 0;
+    if (storage_get_or_create_game(&meta, &uid) == 0 && uid > 0) {
+        core->current_game_uid = uid;
+    } else {
+        core->current_game_uid = 1;
+    }
+
+    /* Capture game icon (e.g. disc0:/PSP_GAME/ICON0.PNG) if not already saved */
+    char icons_dir[256];
+    snprintf(icons_dir, sizeof(icons_dir), "%s/icons", base_storage_dir);
+    ppsspp_capture_icon(info->game_id, meta.category, icons_dir, meta.file_path);
+
+    core->current_session_offset = -1;
+    u32 now_ts = utils_get_timestamp();
+    if (now_ts <= core->last_recorded_session_ts) now_ts = core->last_recorded_session_ts + 1;
+    core->session_start_ts = now_ts;
+    core->last_recorded_session_ts = now_ts;
+    core->session_total_seconds = 0;
+    core->canonical_pending_seconds = 0;
+
+    char jpath[280];
+    snprintf(jpath, sizeof(jpath), "%s/jrn_%s.dat", core->journals_dir, info->game_id);
+    journal_engine_open(&core->engine, jpath);
+    core->mem_seq = core->engine.disk_tail_seq;
+}
 
 int tracker_core_init(TrackerCore *core, const char *db_dir, const char *journals_dir) {
     if (!core) return GDIARY_ERR_INVALID_ARG;
@@ -54,13 +124,7 @@ int tracker_core_init(TrackerCore *core, const char *db_dir, const char *journal
     /* 5. Game detection */
     DetectedGameInfo info;
     if (game_detector_identify_from_file(NULL, &info) == GDIARY_OK && info.is_identified) {
-        strncpy(core->current_disc_id, info.game_id, sizeof(core->current_disc_id) - 1);
-        core->current_game_uid = info.game_uid;
-        core->is_game_active = 1;
-        char jpath[280];
-        snprintf(jpath, sizeof(jpath), "%s/jrn_%s.dat", core->journals_dir, info.game_id);
-        journal_engine_open(&core->engine, jpath);
-        core->mem_seq = core->engine.disk_tail_seq;
+        tracker_core_on_game_detected(core, &info);
     }
 
     core->is_initialized = 1;
@@ -96,6 +160,7 @@ int tracker_core_flush(TrackerCore *core) {
     rec.emu_time_us = cur_emu_time;
 
     rec.session_id = core->session_ctx.session_id;
+    rec.session_start_ts = core->session_start_ts;
     rec.slice_duration_s = core->slice_accumulated_credited_s;
     rec.session_duration_s = (u32)(core->session_accumulated_credited_s + core->slice_accumulated_credited_s);
 
@@ -135,13 +200,7 @@ int tracker_core_tick(TrackerCore *core) {
     if (!core->is_game_active) {
         DetectedGameInfo info;
         if (game_detector_identify_from_file(NULL, &info) == GDIARY_OK && info.is_identified) {
-            strncpy(core->current_disc_id, info.game_id, sizeof(core->current_disc_id) - 1);
-            core->current_game_uid = info.game_uid;
-            core->is_game_active = 1;
-            char jpath[280];
-            snprintf(jpath, sizeof(jpath), "%s/jrn_%s.dat", core->journals_dir, info.game_id);
-            journal_engine_open(&core->engine, jpath);
-            core->mem_seq = core->engine.disk_tail_seq;
+            tracker_core_on_game_detected(core, &info);
         } else {
             return GDIARY_OK;
         }
@@ -154,9 +213,24 @@ int tracker_core_tick(TrackerCore *core) {
         if (sz > 0) {
             u64 phys_records = (u64)(sz / 64ULL);
             if (phys_records > core->mem_seq) {
-                rollback_detected = 1;
+                /* Validate actual tail record on disk to ignore torn writes or corrupt tail */
+                journal_engine_scan_and_recover_tail(&core->engine);
+                if (core->engine.disk_tail_seq > core->mem_seq) {
+                    rollback_detected = 1;
+                }
             }
         }
+    }
+
+    if (rollback_detected) {
+        /* Rollback occurred: decouple session to avoid overwriting pre-rollback playtime */
+        core->current_session_offset = -1;
+        u32 now_ts = utils_get_timestamp();
+        if (now_ts <= core->last_recorded_session_ts) now_ts = core->last_recorded_session_ts + 1;
+        core->session_start_ts = now_ts;
+        core->last_recorded_session_ts = now_ts;
+        core->session_total_seconds = 0;
+        core->canonical_pending_seconds = 0;
     }
 
     HostWallTime wall;
@@ -171,6 +245,33 @@ int tracker_core_tick(TrackerCore *core) {
         core->slice_accumulated_credited_s += sample.credited_duration_s;
         core->slice_accumulated_discarded_s += sample.discarded_duration_s;
         core->slice_accumulated_indet_s += sample.indeterminate_duration_s;
+
+        if (sample.credited_duration_s > 0) {
+            core->canonical_pending_seconds += sample.credited_duration_s;
+
+            u32 now_ts = utils_get_timestamp();
+            if (core->current_session_offset != -1 && !tracker_same_calendar_day(core->session_start_ts, now_ts)) {
+                /* Crossed midnight: finalize previous day session */
+                storage_log_session(core->current_game_uid, core->session_total_seconds,
+                                    core->session_start_ts, &core->current_session_offset);
+                sceIoSync("ms0:", 0);
+
+                /* Start fresh day with guaranteed unique timestamp */
+                core->current_session_offset = -1;
+                if (now_ts <= core->last_recorded_session_ts) now_ts = core->last_recorded_session_ts + 1;
+                core->session_start_ts = now_ts;
+                core->last_recorded_session_ts = now_ts;
+                core->session_total_seconds = 0;
+            }
+
+            if (core->canonical_pending_seconds >= 60) {
+                core->session_total_seconds += core->canonical_pending_seconds;
+                storage_log_session(core->current_game_uid, core->session_total_seconds,
+                                    core->session_start_ts, &core->current_session_offset);
+                sceIoSync("ms0:", 0);
+                core->canonical_pending_seconds = 0;
+            }
+        }
     }
 
     core->ticks_since_last_flush++;
@@ -192,14 +293,27 @@ int tracker_core_shutdown(TrackerCore *core) {
         tracker_core_flush(core);
     }
 
+    if (core->is_game_active) {
+        if (core->canonical_pending_seconds > 0 &&
+            (core->session_total_seconds >= 60 || core->current_session_offset != -1)) {
+            core->session_total_seconds += core->canonical_pending_seconds;
+            storage_log_session(core->current_game_uid, core->session_total_seconds,
+                                core->session_start_ts, &core->current_session_offset);
+            sceIoSync("ms0:", 0);
+            core->canonical_pending_seconds = 0;
+        }
+    }
+
     if (core->is_game_active && core->engine.is_open) {
         journal_engine_close(&core->engine);
     }
 
-    /* Trigger consolidation on shutdown */
-    ConsolidatorContext cctx;
-    if (journal_consolidator_init(&cctx, core->db_dir, core->journals_dir) == GDIARY_OK) {
-        journal_consolidator_run(&cctx);
+    /* Trigger consolidation on shutdown only if a game was active */
+    if (core->is_game_active) {
+        ConsolidatorContext cctx;
+        if (journal_consolidator_init(&cctx, core->db_dir, core->journals_dir) == GDIARY_OK) {
+            journal_consolidator_run(&cctx);
+        }
     }
 
     core->is_initialized = 0;

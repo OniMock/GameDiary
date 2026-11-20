@@ -8,6 +8,7 @@
 #include "tracker_core.h"
 #include "mock_pspkernel.h"
 #include "journal_serialization.h"
+#include "journal_consolidator.h"
 
 static void stage_mock_game(const char *disc_id, const char *title) {
     u8 buf[512];
@@ -219,9 +220,170 @@ TEST_CASE(test_tracker_core_save_state_rollback_recovery) {
     tracker_core_shutdown(&core);
 }
 
+TEST_CASE(test_tracker_core_canonical_live_session_and_rollback_decoupling) {
+    mock_vfs_reset();
+    stage_mock_game("ULUS-10161", "GTA Vice City Stories 2");
+
+    mock_vfs_write_file("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", "time", 4);
+    mock_set_simulated_mtime("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", 2026, 11, 18, 22, 0, 0);
+
+    const char *db = "ms0:/db";
+    const char *jr = "ms0:/db/journals";
+
+    TrackerCore core;
+    ASSERT_EQ(tracker_core_init(&core, db, jr), GDIARY_OK);
+    ASSERT_EQ(core.is_game_active, 1);
+    ASSERT_TRUE(core.current_game_uid > 0);
+
+    /* 1. Verify games.dat created with correct binary size (32 + 96 + 32 = 160B) */
+    char gpath[256], spath[256];
+    snprintf(gpath, sizeof(gpath), "%s/games.dat", db);
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    ASSERT_TRUE(mock_vfs_file_exists(gpath));
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(gpath), 160);
+
+    /* 2. Advance 65 ticks (65s credited) to trigger 60s canonical milestone flush */
+    u64 sim_tick = 1000000ULL;
+    for (int t = 0; t < 65; t++) {
+        sim_tick += 1000000ULL;
+        mock_set_simulated_tick(sim_tick);
+        mock_set_simulated_mtime("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", 2026, 11, 18, 22, (u8)(t / 60), (u8)(t % 60));
+        ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    }
+
+    /* sessions.dat must exist with 1 entry of 12 bytes */
+    ASSERT_TRUE(mock_vfs_file_exists(spath));
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(spath), 12);
+    ASSERT_TRUE(core.current_session_offset >= 0);
+
+    /* 3. Advance another 60 ticks (total 125s) -> in-place overwrite at offset 0 */
+    for (int t = 65; t < 125; t++) {
+        sim_tick += 1000000ULL;
+        mock_set_simulated_tick(sim_tick);
+        mock_set_simulated_mtime("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", 2026, 11, 18, 22, (u8)(t / 60), (u8)(t % 60));
+        ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    }
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(spath), 12);
+
+    /* 4. Simulate Save State / Load State: mem_seq reverts to 1 while physical disk is ahead */
+    core.mem_seq = 1;
+    sim_tick += 1000000ULL;
+    mock_set_simulated_tick(sim_tick);
+    /* Tick triggers rollback detection and session decoupling */
+    ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    ASSERT_EQ(core.current_session_offset, -1);
+    ASSERT_EQ(core.canonical_pending_seconds, 0);
+
+    /* 5. Save-scumming micro-session: play 25s (<60s) */
+    for (int t = 0; t < 25; t++) {
+        sim_tick += 1000000ULL;
+        mock_set_simulated_tick(sim_tick);
+        ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    }
+    /* sessions.dat must NOT be modified: size remains 12B */
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(spath), 12);
+
+    /* 6. Play another 40s (total 65s post-load >= 60s) -> appends NEW session entry */
+    for (int t = 25; t < 65; t++) {
+        sim_tick += 1000000ULL;
+        mock_set_simulated_tick(sim_tick);
+        ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    }
+    /* sessions.dat now has 2 entries (24 bytes): pre-rollback entry + post-rollback entry */
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(spath), 24);
+
+    ASSERT_EQ(tracker_core_shutdown(&core), GDIARY_OK);
+}
+
+static void helper_test_scenario(int credited_target_s, u32 expected_jrn_before, u32 expected_sess_before, u32 expected_sess_after) {
+    mock_vfs_reset();
+    stage_mock_game("ULUS-10160", "Grand Theft Auto: Vice City Stories");
+    mock_vfs_write_file("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", "time", 4);
+    mock_set_simulated_mtime("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", 2026, 11, 19, 10, 0, 0);
+
+    const char *db = "ms0:/db";
+    const char *jr = "ms0:/db/journals";
+    char jpath[256], spath[256];
+    snprintf(jpath, sizeof(jpath), "%s/jrn_ULUS10160.dat", jr);
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+
+    TrackerCore core;
+    ASSERT_EQ(tracker_core_init(&core, db, jr), GDIARY_OK);
+
+    /* 5 ticks stabilization (0 credited) + target credited ticks */
+    u64 sim_tick = 1000000ULL;
+    for (int t = 0; t < (5 + credited_target_s); t++) {
+        sim_tick += 1000000ULL;
+        mock_set_simulated_tick(sim_tick);
+        mock_set_simulated_mtime("ms0:/PSP/SYSTEM/ppsspp_clock.tmp", 2026, 11, 19, 10, (u8)(t / 60), (u8)(t % 60));
+        ASSERT_EQ(tracker_core_tick(&core), GDIARY_OK);
+    }
+
+    /* 1. Inspect journal total duration before shutdown/consolidation */
+    u32 jrn_dur_before = 0;
+    if (mock_vfs_file_exists(jpath)) {
+        u8 jbuf[2048];
+        size_t jsz = 0;
+        if (mock_vfs_read_file(jpath, jbuf, sizeof(jbuf), &jsz) == 0 && jsz >= 64) {
+            size_t num_rec = jsz / 64;
+            for (size_t r = 0; r < num_rec; r++) {
+                JournalRecordV2 rec;
+                journal_record_v2_unpack(&jbuf[r * 64], &rec);
+                jrn_dur_before += rec.slice_duration_s;
+            }
+        }
+    }
+    ASSERT_EQ(jrn_dur_before, expected_jrn_before);
+
+    /* 2. Inspect sessions.dat before consolidation */
+    u32 sess_dur_before = 0;
+    if (mock_vfs_file_exists(spath)) {
+        u8 sbuf[128];
+        size_t ssz = 0;
+        if (mock_vfs_read_file(spath, sbuf, sizeof(sbuf), &ssz) == 0 && ssz >= 12) {
+            sess_dur_before = get_le32(&sbuf[4]);
+        }
+    }
+    ASSERT_EQ(sess_dur_before, expected_sess_before);
+
+    /* 3. Run consolidation simulating reboot / Tier 3 / recovery */
+    ConsolidatorContext cctx;
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&cctx), GDIARY_OK);
+
+    /* 4. Inspect sessions.dat after consolidation: must match expected_sess_after (max strategy, no downgrade!) */
+    ASSERT_TRUE(mock_vfs_file_exists(spath));
+    ASSERT_EQ((size_t)mock_vfs_get_file_size(spath), 12); /* Exactly 1 entry, zero duplication! */
+    u8 sbuf_after[128];
+    size_t ssz_after = 0;
+    ASSERT_EQ(mock_vfs_read_file(spath, sbuf_after, sizeof(sbuf_after), &ssz_after), 0);
+    ASSERT_TRUE(ssz_after >= 12);
+    u32 sess_dur_after = get_le32(&sbuf_after[4]);
+    ASSERT_EQ(sess_dur_after, expected_sess_after);
+}
+
+TEST_CASE(test_tracker_core_stopping_scenarios) {
+    /* Scenario 1: 55s credited -> Journal=55s, sessions.dat before=0s, after=55s */
+    helper_test_scenario(55, 55, 0, 55);
+
+    /* Scenario 2: 60s credited -> Journal=55s, sessions.dat before=60s, after=60s (NEVER downgraded!) */
+    helper_test_scenario(60, 55, 60, 60);
+
+    /* Scenario 3: 65s credited -> Journal=55s, sessions.dat before=60s, after=60s (monotonic preserved!) */
+    helper_test_scenario(65, 55, 60, 60);
+
+    /* Scenario 4: 85s credited -> Journal=85s, sessions.dat before=60s, after=85s (updated in-place to 85s!) */
+    helper_test_scenario(85, 85, 60, 85);
+
+    /* Scenario 5: 90s credited -> Journal=85s, sessions.dat before=60s, after=85s */
+    helper_test_scenario(90, 85, 60, 85);
+}
+
 void run_tracker_core_tests(void) {
     RUN_TEST(test_tracker_core_lifecycle_with_game);
     RUN_TEST(test_tracker_core_without_game);
     RUN_TEST(test_tracker_core_errors);
     RUN_TEST(test_tracker_core_save_state_rollback_recovery);
+    RUN_TEST(test_tracker_core_canonical_live_session_and_rollback_decoupling);
+    RUN_TEST(test_tracker_core_stopping_scenarios);
 }

@@ -32,7 +32,8 @@ typedef struct {
     u32 slice_duration_s;
     u32 session_duration_s;
     u32 flags;
-    u8  reserved[8];
+    u32 session_start_ts;
+    u8  reserved[4];
     u32 checksum;
 } JournalRecordV2;
 

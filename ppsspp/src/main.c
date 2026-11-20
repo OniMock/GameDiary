@@ -8,7 +8,8 @@
 #include <stdio.h>
 #include <string.h>
 
-#include "poc_tests.h"
+#include "common/db_schema.h"
+#include "game_detector.h"
 #include "ppsspp_emu_api.h"
 #include "tracker_core.h"
 
@@ -25,13 +26,35 @@ static int tracker_thread_entry(SceSize args, void *argp) {
     (void)argp;
 
     // Small delay to ensure host filesystem mounting is stable
-    sceKernelDelayThread(100000); // 100ms
+    sceKernelDelayThread(200000); // 200ms
 
-    // Run reproducible validation test suite
-    poc_run_all_tests();
+    // Poll for game detection (up to 3 seconds)
+    DetectedGameInfo info;
+    int detected = 0;
+    for (int i = 0; i < 30 && g_running; i++) {
+        if (game_detector_identify_from_file(NULL, &info) == GDIARY_OK && info.is_identified) {
+            detected = 1;
+            break;
+        }
+        sceKernelDelayThread(100000); // 100ms
+    }
 
-    // Initialize live heartbeat tracking and telemetry
-    poc_heartbeat_init();
+    if (!detected) {
+        ppsspp_send_debug_output("[GameDiaryPPSSPP] No game or homebrew detected. Tracker idle.\n", 61);
+        while (g_running) {
+            sceKernelDelayThread(1000000);
+        }
+        return 0;
+    }
+
+    // Self-exclusion: Don't track GameDiary itself to avoid database pollution
+    if (strcmp(info.game_id, GDIARY_SELF_ID) == 0 || strstr(info.game_id, "GAMEDIARY")) {
+        ppsspp_send_debug_output("[GameDiaryPPSSPP] Self-detected GameDiary, skipping tracker.\n", 60);
+        while (g_running) {
+            sceKernelDelayThread(1000000);
+        }
+        return 0;
+    }
 
     // Initialize production tracker core
     tracker_core_init(&g_tracker, "ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals");
@@ -39,7 +62,6 @@ static int tracker_thread_entry(SceSize args, void *argp) {
     // Main tracking loop (1.0s ticks)
     while (g_running) {
         sceKernelDelayThread(1000000); // 1.0 second delay
-        poc_heartbeat_tick();
         tracker_core_tick(&g_tracker);
     }
 

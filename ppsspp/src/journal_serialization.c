@@ -115,7 +115,8 @@ void journal_record_v2_pack(const JournalRecordV2 *src, u8 out[64]) {
     put_le32(&out[40], src->slice_duration_s);
     put_le32(&out[44], src->session_duration_s);
     put_le32(&out[48], src->flags);
-    memcpy(&out[52], src->reserved, 8);
+    put_le32(&out[52], src->session_start_ts);
+    memcpy(&out[56], src->reserved, 4);
 
     calc_crc = crc32_le(0, out, 60);
     put_le32(&out[60], calc_crc);
@@ -147,7 +148,8 @@ int journal_record_v2_unpack(const u8 in[64], JournalRecordV2 *dst) {
     dst->slice_duration_s   = get_le32(&in[40]);
     dst->session_duration_s = get_le32(&in[44]);
     dst->flags              = get_le32(&in[48]);
-    memcpy(dst->reserved, &in[52], 8);
+    dst->session_start_ts   = get_le32(&in[52]);
+    memcpy(dst->reserved, &in[56], 4);
     dst->checksum           = stored_crc;
 
     return GDIARY_OK;

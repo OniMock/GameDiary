@@ -60,6 +60,7 @@ TEST_CASE(test_journal_record_v2_pack_unpack) {
     rec.slice_duration_s = 30;
     rec.session_duration_s = 60;
     rec.flags = JRNL_FLAG_NOMINAL;
+    rec.session_start_ts = 1700000000;
 
     u8 raw[64];
     journal_record_v2_pack(&rec, raw);
@@ -74,6 +75,7 @@ TEST_CASE(test_journal_record_v2_pack_unpack) {
     ASSERT_EQ(out.slice_duration_s, 30);
     ASSERT_EQ(out.session_duration_s, 60);
     ASSERT_EQ(out.flags, JRNL_FLAG_NOMINAL);
+    ASSERT_EQ(out.session_start_ts, 1700000000);
 
     /* Corrupt CRC */
     raw[63] ^= 0xFF;

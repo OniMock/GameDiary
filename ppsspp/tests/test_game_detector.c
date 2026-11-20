@@ -178,8 +178,131 @@ TEST_CASE(test_game_detector_identify_from_file) {
     ASSERT_EQ(game_detector_identify_from_file(NULL, NULL), GDIARY_ERR_INVALID_ARG);
 }
 
+static size_t build_synthetic_pbp(u8 *out_buf, const char *disc_id, const char *title, const char *category) {
+    u8 sfo_buf[1024];
+    size_t sfo_sz = build_synthetic_sfo(sfo_buf, disc_id, title, category);
+
+    memset(out_buf, 0, 4096);
+    /* Magic "\0PBP" */
+    out_buf[0] = 0x00;
+    out_buf[1] = 'P';
+    out_buf[2] = 'B';
+    out_buf[3] = 'P';
+    /* Version 1.0 */
+    put_le32(&out_buf[4], 0x00010000);
+
+    u32 sfo_ofs = 40;
+    u32 icon0_ofs = sfo_ofs + sfo_sz;
+    while (icon0_ofs % 4 != 0) icon0_ofs++;
+
+    /* Put fake PNG header at icon0 */
+    u8 png_sig[8] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    memcpy(&out_buf[icon0_ofs], png_sig, 8);
+    u32 icon1_ofs = icon0_ofs + 16;
+    u32 pic0_ofs = icon1_ofs;
+    u32 pic1_ofs = icon1_ofs;
+    u32 snd0_ofs = icon1_ofs;
+    u32 elf_ofs = icon1_ofs;
+    u32 psar_ofs = elf_ofs + 32;
+
+    put_le32(&out_buf[8], sfo_ofs);
+    put_le32(&out_buf[12], icon0_ofs);
+    put_le32(&out_buf[16], icon1_ofs);
+    put_le32(&out_buf[20], pic0_ofs);
+    put_le32(&out_buf[24], pic1_ofs);
+    put_le32(&out_buf[28], snd0_ofs);
+    put_le32(&out_buf[32], elf_ofs);
+    put_le32(&out_buf[36], psar_ofs);
+
+    memcpy(&out_buf[sfo_ofs], sfo_buf, sfo_sz);
+    return psar_ofs;
+}
+
+TEST_CASE(test_game_detector_pbp_and_homebrew_parity) {
+    mock_vfs_reset();
+
+    /* Scenario 1: SDLPoP-PSP (TITLE="Prince of Persia", DISC_ID="UCJS10041", CATEGORY="MG") */
+    u8 pbp_buf[4096];
+    size_t pbp_sz = build_synthetic_pbp(pbp_buf, "UCJS10041", "Prince of Persia", "MG");
+    mock_vfs_write_file("umd0:/EBOOT.PBP", pbp_buf, pbp_sz);
+
+    DetectedGameInfo info;
+    ASSERT_EQ(game_detector_identify_from_pbp("umd0:/EBOOT.PBP", &info), GDIARY_OK);
+    ASSERT_EQ(info.is_identified, 1);
+    /* Parity: UCJS10041 must be rejected and DJB2 hash of "princeofpersia" produces HBX608CBD9F */
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+    ASSERT_STR_EQ(info.game_title, "Prince of Persia");
+    ASSERT_STR_EQ(info.category, "MG");
+    ASSERT_EQ(info.icon0_size, 16);
+
+    /* Scenario 2: Homebrew with custom DISC_ID (not starting with UC, UL, NP) */
+    pbp_sz = build_synthetic_pbp(pbp_buf, "MYGAME01", "My Awesome Homebrew", "MG");
+    mock_vfs_write_file("host0:/EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_identify_from_pbp("host0:/EBOOT.PBP", &info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "MYGAME01");
+    ASSERT_STR_EQ(info.game_title, "My Awesome Homebrew");
+
+    /* Scenario 3: Homebrew without DISC_ID (e.g. Cave Story) */
+    pbp_sz = build_synthetic_pbp(pbp_buf, "", "Cave Story", "MG");
+    mock_vfs_write_file("EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_identify_from_pbp("EBOOT.PBP", &info), GDIARY_OK);
+    /* DJB2 of "cavestory" produces HBXF2817505 */
+    ASSERT_STR_EQ(info.game_id, "HBXF2817505");
+    ASSERT_STR_EQ(info.game_title, "Cave Story");
+
+    /* Scenario 4: Truncated / Corrupt PBP */
+    mock_vfs_write_file("corrupt.pbp", "not_a_pbp", 9);
+    ASSERT_EQ(game_detector_identify_from_pbp("corrupt.pbp", &info), GDIARY_ERR_CORRUPT);
+
+    /* Scenario 5: File not found */
+    ASSERT_EQ(game_detector_identify_from_pbp("nonexistent.pbp", &info), GDIARY_ERR_NOT_FOUND);
+}
+
+TEST_CASE(test_game_detector_probe_virtual_mounts) {
+    mock_vfs_reset();
+
+    DetectedGameInfo info;
+    u8 pbp_buf[4096];
+    size_t pbp_sz = build_synthetic_pbp(pbp_buf, "UCJS10041", "Prince of Persia", "MG");
+
+    /* Test 1: Probe finds umd0:/EBOOT.PBP (PPSSPP 1.20.4 external mount) */
+    mock_vfs_write_file("umd0:/EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_probe_active_pbp(&info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+    ASSERT_STR_EQ(info.found_pbp_path, "umd0:/EBOOT.PBP");
+
+    /* Test 2: Probe finds host0:/EBOOT.PBP (PPSSPP upstream external mount) */
+    mock_vfs_reset();
+    mock_vfs_write_file("host0:/EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_probe_active_pbp(&info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+    ASSERT_STR_EQ(info.found_pbp_path, "host0:/EBOOT.PBP");
+
+    /* Test 3: Probe finds EBOOT.PBP in cwd */
+    mock_vfs_reset();
+    mock_vfs_write_file("EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_probe_active_pbp(&info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+    ASSERT_STR_EQ(info.found_pbp_path, "EBOOT.PBP");
+
+    /* Test 4: Probe non-standard name via directory enumeration (e.g. prince.pbp) */
+    mock_vfs_reset();
+    mock_vfs_write_file("umd0:/prince.pbp", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_probe_active_pbp(&info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+    ASSERT_STR_EQ(info.found_pbp_path, "umd0:/prince.pbp");
+
+    /* Test 5: Fallback from game_detector_identify_from_file when disc0 doesn't exist */
+    mock_vfs_reset();
+    mock_vfs_write_file("umd0:/EBOOT.PBP", pbp_buf, pbp_sz);
+    ASSERT_EQ(game_detector_identify_from_file(NULL, &info), GDIARY_OK);
+    ASSERT_STR_EQ(info.game_id, "HBX608CBD9F");
+}
+
 void run_game_detector_tests(void) {
     RUN_TEST(test_game_detector_normalize_and_uid);
     RUN_TEST(test_game_detector_parse_memory);
     RUN_TEST(test_game_detector_identify_from_file);
+    RUN_TEST(test_game_detector_pbp_and_homebrew_parity);
+    RUN_TEST(test_game_detector_probe_virtual_mounts);
 }

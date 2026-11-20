@@ -192,8 +192,177 @@ TEST_CASE(test_consolidator_run_flow) {
     ASSERT_EQ(journal_consolidator_run(NULL), GDIARY_ERR_INVALID_ARG);
 }
 
+TEST_CASE(test_consolidator_deduplication_and_update) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+
+    char gpath[256], spath[256], jpath[256];
+    snprintf(gpath, sizeof(gpath), "%s/games.dat", db);
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    snprintf(jpath, sizeof(jpath), "%s/jrn_ULUS10160.dat", jr);
+
+    /* 1. Pre-populate games.dat with game_uid=1 and disc_id="ULUS10160" */
+    u8 ghdr[32];
+    memset(ghdr, 0, sizeof(ghdr));
+    put_le32(&ghdr[0], 0x444D4147); /* MAGIC GAMD */
+    put_le32(&ghdr[4], 3);          /* version 3 */
+    put_le32(&ghdr[8], 1);          /* num_entries = 1 */
+    put_le32(&ghdr[12], 2);         /* next_uid = 2 */
+    put_le32(&ghdr[16], 0x444D4147);/* ready_flag */
+
+    u8 gentry[96];
+    memset(gentry, 0, sizeof(gentry));
+    put_le32(&gentry[0], 1);        /* uid = 1 */
+    strncpy((char *)&gentry[4], "ULUS10160", 15);
+    strncpy((char *)&gentry[20], "GTA Vice City Stories", 63);
+
+    /* Write games.dat (header + entry + trailing header) */
+    u8 full_games[32 + 96 + 32];
+    memcpy(&full_games[0], ghdr, 32);
+    memcpy(&full_games[32], gentry, 96);
+    memcpy(&full_games[32 + 96], ghdr, 32);
+    mock_vfs_write_file(gpath, full_games, sizeof(full_games));
+
+    /* 2. Pre-populate sessions.dat with a live session: uid=1, duration=60, timestamp=1700000000 */
+    u8 live_sess[12];
+    put_le32(&live_sess[0], 1);
+    put_le32(&live_sess[4], 60);
+    put_le32(&live_sess[8], 1700000000);
+    mock_vfs_write_file(spath, live_sess, 12);
+
+    /* 3. Create journal containing records for ULUS10160 with session_start_ts = 1700000000 and total duration = 120s */
+    JournalEngine jeng;
+    journal_engine_open(&jeng, jpath);
+    JournalRecordV2 r1, r2;
+    memset(&r1, 0, sizeof(r1));
+    r1.seq_num = 1;
+    r1.session_id = 1;
+    r1.session_start_ts = 1700000000;
+    r1.slice_duration_s = 60;
+    r1.session_duration_s = 60;
+    r1.wall_year = 2026;
+    r1.wall_day = 18;
+    journal_engine_append(&jeng, &r1);
+
+    memset(&r2, 0, sizeof(r2));
+    r2.seq_num = 2;
+    r2.session_id = 1;
+    r2.session_start_ts = 1700000000;
+    r2.slice_duration_s = 60;
+    r2.session_duration_s = 120;
+    r2.wall_year = 2026;
+    r2.wall_day = 18;
+    journal_engine_append(&jeng, &r2);
+    journal_engine_close(&jeng);
+
+    /* 4. Run consolidator */
+    ConsolidatorContext ctx;
+    ASSERT_EQ(journal_consolidator_init(&ctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&ctx), GDIARY_OK);
+
+    /* 5. Verify sessions.dat: Must NOT duplicate! Must be exactly 1 entry (12 bytes) with duration updated to 120 */
+    size_t sz = mock_vfs_get_file_size(spath);
+    ASSERT_EQ(sz, 12); /* Exactly 1 entry! */
+
+    u8 read_back[12];
+    size_t out_sz = 0;
+    ASSERT_EQ(mock_vfs_read_file(spath, read_back, sizeof(read_back), &out_sz), 0);
+    ASSERT_EQ(out_sz, 12);
+    u32 read_uid = get_le32(&read_back[0]);
+    u32 read_dur = get_le32(&read_back[4]);
+    ASSERT_EQ(read_uid, 1);
+    ASSERT_EQ(read_dur, 120); /* Duration updated to 120, zero duplication! */
+}
+
+TEST_CASE(test_consolidator_scenario_b_distinct_sessions_less_than_60s) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+    char gpath[256], spath[256], jpath[256];
+    snprintf(gpath, sizeof(gpath), "%s/games.dat", db);
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    snprintf(jpath, sizeof(jpath), "%s/jrn_ULUS10160.dat", jr);
+
+    /* 1. Stage games.dat */
+    u8 ghdr[32];
+    memset(ghdr, 0, sizeof(ghdr));
+    put_le32(&ghdr[0], 0x444D4147);
+    put_le32(&ghdr[4], 3);
+    put_le32(&ghdr[8], 1);
+    put_le32(&ghdr[12], 2);
+    put_le32(&ghdr[16], 0x444D4147);
+    put_le32(&ghdr[24], 1);
+
+    u8 gentry[96];
+    memset(gentry, 0, sizeof(gentry));
+    put_le32(&gentry[0], 1);
+    strncpy((char *)&gentry[4], "ULUS10160", 15);
+    strncpy((char *)&gentry[20], "GTA Vice City Stories", 63);
+
+    u8 full_games[32 + 96 + 32];
+    memcpy(&full_games[0], ghdr, 32);
+    memcpy(&full_games[32], gentry, 96);
+    memcpy(&full_games[32 + 96], ghdr, 32);
+    mock_vfs_write_file(gpath, full_games, sizeof(full_games));
+
+    /* 2. Pre-populate sessions.dat with first session at T = 1700000000, duration = 60s */
+    u8 live_sess[12];
+    put_le32(&live_sess[0], 1);
+    put_le32(&live_sess[4], 60);
+    put_le32(&live_sess[8], 1700000000);
+    mock_vfs_write_file(spath, live_sess, 12);
+
+    /* 3. Journal records a NEW distinct session started only 10s later (T = 1700000010, < 60s difference!) */
+    JournalEngine jeng;
+    journal_engine_open(&jeng, jpath);
+    JournalRecordV2 r1;
+    memset(&r1, 0, sizeof(r1));
+    r1.seq_num = 1;
+    r1.session_id = 2;              /* Distinct session ID */
+    r1.session_start_ts = 1700000010; /* Distinct start timestamp: 10s later */
+    r1.slice_duration_s = 60;
+    r1.session_duration_s = 60;
+    r1.wall_year = 2026;
+    r1.wall_day = 18;
+    journal_engine_append(&jeng, &r1);
+    journal_engine_close(&jeng);
+
+    /* 4. Run consolidator */
+    ConsolidatorContext ctx;
+    ASSERT_EQ(journal_consolidator_init(&ctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&ctx), GDIARY_OK);
+
+    /* 5. Verify sessions.dat: Must preserve BOTH sessions (24 bytes) without confusing them! */
+    size_t sz = mock_vfs_get_file_size(spath);
+    ASSERT_EQ(sz, 24); /* Exactly 2 independent entries! */
+
+    u8 read_back[24];
+    size_t out_sz = 0;
+    ASSERT_EQ(mock_vfs_read_file(spath, read_back, sizeof(read_back), &out_sz), 0);
+    ASSERT_EQ(out_sz, 24);
+
+    /* Session 1 */
+    u32 uid1 = get_le32(&read_back[0]);
+    u32 dur1 = get_le32(&read_back[4]);
+    u32 ts1  = get_le32(&read_back[8]);
+    ASSERT_EQ(uid1, 1);
+    ASSERT_EQ(dur1, 60);
+    ASSERT_EQ(ts1, 1700000000);
+
+    /* Session 2 */
+    u32 uid2 = get_le32(&read_back[12]);
+    u32 dur2 = get_le32(&read_back[16]);
+    u32 ts2  = get_le32(&read_back[20]);
+    ASSERT_EQ(uid2, 1);
+    ASSERT_EQ(dur2, 60);
+    ASSERT_EQ(ts2, 1700000010);
+}
+
 void run_journal_consolidator_tests(void) {
     RUN_TEST(test_consolidator_init_and_space);
     RUN_TEST(test_consolidator_psp_additions);
     RUN_TEST(test_consolidator_run_flow);
+    RUN_TEST(test_consolidator_deduplication_and_update);
+    RUN_TEST(test_consolidator_scenario_b_distinct_sessions_less_than_60s);
 }
