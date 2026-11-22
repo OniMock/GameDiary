@@ -94,6 +94,7 @@ void mock_vfs_reset(void) {
     s_fail_malloc_skip = 0;
     s_simulated_tick = 1000000ULL;
     mock_reset_active_modules();
+    mock_thread_evf_reset();
 }
 
 static int find_file(const char *path) {
@@ -365,6 +366,16 @@ int sceIoSync(const char *dev, unsigned int flag) {
     return 0;
 }
 
+int sceIoDevctl(const char *dev, unsigned int cmd, void *indata, int inlen, void *outdata, int outlen) {
+    (void)dev;
+    (void)cmd;
+    (void)indata;
+    (void)inlen;
+    (void)outdata;
+    (void)outlen;
+    return 0;
+}
+
 int sceIoGetstat(const char *file, SceIoStat *stat) {
     if (s_fail_getstat) {
         s_fail_getstat--;
@@ -565,5 +576,264 @@ int sceKernelQueryModuleInfo(SceUID modid, SceKernelModuleInfo *info) {
     int idx = (int)modid - 1;
     if (idx < 0 || idx >= s_mock_module_count) return -1;
     memcpy(info, &s_mock_modules[idx], sizeof(SceKernelModuleInfo));
+    return 0;
+}
+
+#define MAX_MOCK_EVFS 16
+typedef struct {
+    char name[32];
+    u32 pattern;
+    int is_created;
+} MockEvf;
+
+#define MAX_MOCK_THREADS 16
+typedef struct {
+    char name[32];
+    SceKernelThreadEntry entry;
+    int is_created;
+    int is_running;
+    int is_dormant;
+    int exit_status;
+} MockThread;
+
+static MockEvf s_evfs[MAX_MOCK_EVFS];
+static MockThread s_threads[MAX_MOCK_THREADS];
+
+static int s_fail_evf_create = 0;
+static int s_fail_evf_set = 0;
+static int s_fail_evf_delete = 0;
+static int s_fail_evf_wait = 0;
+static int s_fail_thread_create = 0;
+static int s_fail_thread_start = 0;
+static int s_fail_thread_wait = 0;
+static int s_fail_thread_wait_code = 0;
+static int s_fail_thread_delete = 0;
+static int s_fail_thread_terminate_delete = 0;
+static int s_fail_refer_thread_status = 0;
+static int s_thread_status_override[MAX_MOCK_THREADS];
+static int s_thread_dormant_delays[MAX_MOCK_THREADS];
+
+void mock_thread_evf_reset(void) {
+    memset(s_evfs, 0, sizeof(s_evfs));
+    memset(s_threads, 0, sizeof(s_threads));
+    memset(s_thread_dormant_delays, 0, sizeof(s_thread_dormant_delays));
+    memset(s_thread_status_override, 0, sizeof(s_thread_status_override));
+    s_fail_evf_create = 0;
+    s_fail_evf_set = 0;
+    s_fail_evf_delete = 0;
+    s_fail_evf_wait = 0;
+    s_fail_thread_create = 0;
+    s_fail_thread_start = 0;
+    s_fail_thread_wait = 0;
+    s_fail_thread_wait_code = 0;
+    s_fail_thread_delete = 0;
+    s_fail_thread_terminate_delete = 0;
+    s_fail_refer_thread_status = 0;
+}
+
+void mock_set_fail_evf_create(int fail) { s_fail_evf_create = fail; }
+void mock_set_fail_evf_set(int fail) { s_fail_evf_set = fail; }
+void mock_set_fail_evf_delete(int fail) { s_fail_evf_delete = fail; }
+void mock_set_fail_evf_wait(int code) { s_fail_evf_wait = code; }
+void mock_set_fail_thread_create(int fail) { s_fail_thread_create = fail; }
+void mock_set_fail_thread_start(int fail) { s_fail_thread_start = fail; }
+void mock_set_fail_thread_wait(int fail) { s_fail_thread_wait = fail; }
+void mock_set_fail_thread_wait_code(int code) { s_fail_thread_wait_code = code; }
+void mock_set_fail_thread_delete(int fail) { s_fail_thread_delete = fail; }
+void mock_set_fail_thread_terminate_delete(int code) { s_fail_thread_terminate_delete = code; }
+void mock_set_fail_refer_thread_status(int code) { s_fail_refer_thread_status = code; }
+void mock_set_thread_status_override(SceUID thid, int status) {
+    int idx = (int)thid - 1;
+    if (idx >= 0 && idx < MAX_MOCK_THREADS) {
+        s_thread_status_override[idx] = status;
+    }
+}
+void mock_set_thread_dormant_after_delays(SceUID thid, int delays) {
+    int idx = (int)thid - 1;
+    if (idx >= 0 && idx < MAX_MOCK_THREADS) {
+        s_thread_dormant_delays[idx] = delays;
+    }
+}
+
+int sceKernelDelayThread(SceUInt usec) {
+    (void)usec;
+    for (int i = 0; i < MAX_MOCK_THREADS; i++) {
+        if (s_thread_dormant_delays[i] > 0) {
+            s_thread_dormant_delays[i]--;
+            if (s_thread_dormant_delays[i] == 0) {
+                s_threads[i].is_running = 0;
+                s_threads[i].is_dormant = 1;
+                s_thread_status_override[i] = 0;
+            }
+        }
+    }
+    return 0;
+}
+
+SceUID sceKernelCreateEventFlag(const char *name, int attr, int bits, void *opt) {
+    (void)attr;
+    (void)opt;
+    if (s_fail_evf_create) return -1;
+    for (int i = 0; i < MAX_MOCK_EVFS; i++) {
+        if (!s_evfs[i].is_created) {
+            s_evfs[i].is_created = 1;
+            s_evfs[i].pattern = (u32)bits;
+            if (name) strncpy(s_evfs[i].name, name, sizeof(s_evfs[i].name) - 1);
+            return (SceUID)(i + 1);
+        }
+    }
+    return -1;
+}
+
+int sceKernelSetEventFlag(SceUID evid, u32 bits) {
+    if (s_fail_evf_set) return -1;
+    int idx = (int)evid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_EVFS || !s_evfs[idx].is_created) return -1;
+    s_evfs[idx].pattern |= bits;
+    return 0;
+}
+
+int sceKernelClearEventFlag(SceUID evid, u32 bits) {
+    int idx = (int)evid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_EVFS || !s_evfs[idx].is_created) return -1;
+    s_evfs[idx].pattern &= ~bits;
+    return 0;
+}
+
+int sceKernelWaitEventFlag(SceUID evid, u32 bits, u32 wait, u32 *outBits, SceUInt *timeout) {
+    return sceKernelWaitEventFlagCB(evid, bits, wait, outBits, timeout);
+}
+
+int sceKernelWaitEventFlagCB(SceUID evid, u32 bits, u32 wait, u32 *outBits, SceUInt *timeout) {
+    (void)timeout;
+    if (s_fail_evf_wait) return s_fail_evf_wait;
+    int idx = (int)evid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_EVFS || !s_evfs[idx].is_created) return SCE_KERNEL_ERROR_UNKNOWN_EVFID;
+
+    if (s_evfs[idx].pattern & bits) {
+        if (outBits) *outBits = (s_evfs[idx].pattern & bits);
+        if (wait & PSP_EVENT_WAITCLEAR) {
+            s_evfs[idx].pattern &= ~bits;
+        }
+        return 0;
+    }
+    return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+}
+
+int sceKernelDeleteEventFlag(SceUID evid) {
+    if (s_fail_evf_delete) return -1;
+    int idx = (int)evid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_EVFS || !s_evfs[idx].is_created) return -1;
+    s_evfs[idx].is_created = 0;
+    s_evfs[idx].pattern = 0;
+    return 0;
+}
+
+SceUID sceKernelCreateThread(const char *name, SceKernelThreadEntry entry, int initPriority,
+                             int stackSize, SceUInt attr, void *option) {
+    (void)initPriority;
+    (void)stackSize;
+    (void)attr;
+    (void)option;
+    if (s_fail_thread_create) return -1;
+    for (int i = 0; i < MAX_MOCK_THREADS; i++) {
+        if (!s_threads[i].is_created) {
+            s_threads[i].is_created = 1;
+            s_threads[i].is_running = 0;
+            s_threads[i].is_dormant = 0;
+            s_threads[i].exit_status = 0;
+            s_threads[i].entry = entry;
+            if (name) strncpy(s_threads[i].name, name, sizeof(s_threads[i].name) - 1);
+            return (SceUID)(i + 1);
+        }
+    }
+    return -1;
+}
+
+int sceKernelStartThread(SceUID thid, SceSize arglen, void *argp) {
+    (void)arglen;
+    (void)argp;
+    if (s_fail_thread_start) return -1;
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) return -1;
+    s_threads[idx].is_running = 1;
+    s_threads[idx].is_dormant = 0;
+    return 0;
+}
+
+int sceKernelWaitThreadEnd(SceUID thid, SceUInt *timeout) {
+    (void)timeout;
+    if (s_fail_thread_wait_code) return s_fail_thread_wait_code;
+    if (s_fail_thread_wait) return -1;
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) {
+        return SCE_KERNEL_ERROR_ILLEGAL_THID;
+    }
+    s_threads[idx].is_running = 0;
+    s_threads[idx].is_dormant = 1;
+    return 0;
+}
+
+int sceKernelGetThreadExitStatus(SceUID thid) {
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) {
+        return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    }
+    if (s_threads[idx].is_dormant) {
+        return s_threads[idx].exit_status;
+    }
+    return SCE_KERNEL_ERROR_NOT_DORMANT;
+}
+
+int sceKernelDeleteThread(SceUID thid) {
+    if (s_fail_thread_delete) return (s_fail_thread_delete < 0 ? s_fail_thread_delete : -s_fail_thread_delete);
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) {
+        return SCE_KERNEL_ERROR_ILLEGAL_THID;
+    }
+    int is_stopped = s_threads[idx].is_dormant || (s_thread_status_override[idx] & (PSP_THREAD_STOPPED | PSP_THREAD_KILLED));
+    if (s_threads[idx].is_running && !is_stopped) {
+        return SCE_KERNEL_ERROR_NOT_DORMANT;
+    }
+    s_threads[idx].is_created = 0;
+    s_threads[idx].is_running = 0;
+    s_threads[idx].is_dormant = 0;
+    return 0;
+}
+
+int sceKernelTerminateDeleteThread(SceUID thid) {
+    if (s_fail_thread_terminate_delete != 0) {
+        return s_fail_thread_terminate_delete;
+    }
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) {
+        return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    }
+    s_threads[idx].is_created = 0;
+    s_threads[idx].is_running = 0;
+    s_threads[idx].is_dormant = 0;
+    return 0;
+}
+
+int sceKernelReferThreadStatus(SceUID thid, SceKernelThreadInfo *info) {
+    if (s_fail_refer_thread_status) return s_fail_refer_thread_status;
+    if (!info) return -1;
+    int idx = (int)thid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_THREADS || !s_threads[idx].is_created) {
+        return SCE_KERNEL_ERROR_UNKNOWN_THID;
+    }
+    memset(info, 0, sizeof(SceKernelThreadInfo));
+    info->size = sizeof(SceKernelThreadInfo);
+    strncpy(info->name, s_threads[idx].name, sizeof(info->name) - 1);
+    if (s_thread_status_override[idx] != 0) {
+        info->status = s_thread_status_override[idx];
+    } else if (s_threads[idx].is_dormant) {
+        info->status = PSP_THREAD_STOPPED;
+    } else if (s_threads[idx].is_running) {
+        info->status = PSP_THREAD_RUNNING;
+    } else {
+        info->status = PSP_THREAD_READY;
+    }
+    info->exitStatus = s_threads[idx].exit_status;
     return 0;
 }

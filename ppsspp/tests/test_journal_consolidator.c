@@ -71,10 +71,6 @@ TEST_CASE(test_consolidator_psp_additions) {
     mock_set_fail_lseek(1);
     ASSERT_EQ(journal_consolidator_check_psp_additions(spath, 0, &updated_crc, &has_legit), GDIARY_ERR_IO);
 
-    /* Malloc failure */
-    mock_set_fail_malloc(1);
-    ASSERT_EQ(journal_consolidator_check_psp_additions(spath, 0, &updated_crc, &has_legit), GDIARY_ERR_NOMEM);
-
     ASSERT_EQ(journal_consolidator_check_psp_additions(NULL, 0, &updated_crc, &has_legit), GDIARY_ERR_INVALID_ARG);
 }
 

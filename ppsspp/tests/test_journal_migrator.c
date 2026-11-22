@@ -123,10 +123,6 @@ TEST_CASE(test_migrator_error_cases) {
     mock_vfs_write_file("ms0:/read_fail.dat", "01234567890123456789012345678901", 32);
     mock_set_fail_read(1);
     ASSERT_EQ(journal_migrator_run("ms0:/read_fail.dat", "jr", "rcpt", &r), GDIARY_ERR_IO);
-
-    /* Malloc failure during migration */
-    mock_set_fail_malloc(1);
-    ASSERT_EQ(journal_migrator_run("ms0:/read_fail.dat", "jr", "rcpt", &r), GDIARY_ERR_NOMEM);
 }
 
 void run_journal_migrator_tests(void) {

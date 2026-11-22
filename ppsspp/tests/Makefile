@@ -15,6 +15,8 @@ SRCS = ../src/journal_serialization.c \
        ../src/journal_migrator.c \
        ../src/icon_capture.c \
        ../src/tracker_core.c \
+       ../src/plugin_config.c \
+       ../src/main.c \
        ../../src/common/storage.c \
        ../../src/common/utils.c \
        mock_pspkernel.c \
@@ -31,6 +33,8 @@ SRCS = ../src/journal_serialization.c \
        test_journal_migrator.c \
        test_icon_capture.c \
        test_tracker_core.c \
+       test_plugin_config.c \
+       test_module_lifecycle.c \
        test_fuzzing.c \
        test_runner.c
 
@@ -50,12 +54,19 @@ test: $(TARGET)
 	./$(TARGET)
 
 coverage: test
-	lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc branch_coverage=1 --ignore-errors inconsistent,gcov,unused || \
-	lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc lcov_branch_coverage=1
-	lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc branch_coverage=1 --ignore-errors inconsistent,unused || \
-	lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc lcov_branch_coverage=1
-	genhtml coverage_ppsspp.info --output-directory coverage_html --branch-coverage || true
-	lcov --list coverage_ppsspp.info --rc branch_coverage=1 || lcov --list coverage_ppsspp.info
+	@if command -v lcov >/dev/null 2>&1; then \
+		lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc branch_coverage=1 --ignore-errors inconsistent,gcov,unused || \
+		lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc lcov_branch_coverage=1; \
+		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc branch_coverage=1 --ignore-errors inconsistent,unused || \
+		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc lcov_branch_coverage=1; \
+		genhtml coverage_ppsspp.info --output-directory coverage_html --branch-coverage || true; \
+		lcov --list coverage_ppsspp.info --rc branch_coverage=1 || lcov --list coverage_ppsspp.info; \
+	else \
+		echo "====================================================="; \
+		echo "  lcov not installed: executing direct gcov summary"; \
+		echo "====================================================="; \
+		gcov ../src/main.c ../src/tracker_core.c ../src/journal_engine.c ../src/journal_consolidator.c ../src/journal_serialization.c ../src/clock_filter.c ../src/clock_provider.c ../src/game_detector.c ../src/icon_capture.c ../src/journal_migrator.c ../src/persistence_manager.c ../src/plugin_config.c ../src/recovery_manager.c ../src/rollback_reconciler.c ../src/session_manager.c; \
+	fi
 
 clean:
 	rm -rf $(TARGET) $(OBJS) *.gcno *.gcda ../src/*.gcno ../src/*.gcda ../../src/common/*.gcno ../../src/common/*.gcda coverage*.info coverage_html
