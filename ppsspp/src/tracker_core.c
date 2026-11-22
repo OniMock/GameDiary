@@ -14,6 +14,7 @@
 #include "common/utils.h"
 #include "common/models.h"
 #include "icon_capture.h"
+#include "plugin_config.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -64,10 +65,12 @@ static void tracker_core_on_game_detected(TrackerCore *core, const DetectedGameI
         core->current_game_uid = 1;
     }
 
-    /* Capture game icon (e.g. disc0:/PSP_GAME/ICON0.PNG) if not already saved */
-    char icons_dir[256];
-    snprintf(icons_dir, sizeof(icons_dir), "%s/icons", base_storage_dir);
-    ppsspp_capture_icon(info->game_id, meta.category, icons_dir, meta.file_path);
+    /* Capture game icon (e.g. disc0:/PSP_GAME/ICON0.PNG) if enabled in plugin.dat and not already saved */
+    if (plugin_config_get()->icon_enabled) {
+        char icons_dir[256];
+        snprintf(icons_dir, sizeof(icons_dir), "%s/icons", base_storage_dir);
+        ppsspp_capture_icon(info->game_id, meta.category, icons_dir, meta.file_path);
+    }
 
     core->current_session_offset = -1;
     u32 now_ts = utils_get_timestamp();
@@ -289,16 +292,24 @@ int tracker_core_tick(TrackerCore *core) {
 int tracker_core_shutdown(TrackerCore *core) {
     if (!core || !core->is_initialized) return GDIARY_ERR_NOT_INITIALIZED;
 
+    int res = GDIARY_OK;
+
     if (core->is_game_active && core->slice_accumulated_credited_s > 0) {
-        tracker_core_flush(core);
+        int flush_res = tracker_core_flush(core);
+        if (flush_res != GDIARY_OK && res == GDIARY_OK) {
+            res = flush_res;
+        }
     }
 
     if (core->is_game_active) {
         if (core->canonical_pending_seconds > 0 &&
             (core->session_total_seconds >= 60 || core->current_session_offset != -1)) {
             core->session_total_seconds += core->canonical_pending_seconds;
-            storage_log_session(core->current_game_uid, core->session_total_seconds,
-                                core->session_start_ts, &core->current_session_offset);
+            int log_res = storage_log_session(core->current_game_uid, core->session_total_seconds,
+                                              core->session_start_ts, &core->current_session_offset);
+            if (log_res != GDIARY_OK && res == GDIARY_OK) {
+                res = log_res;
+            }
             sceIoSync("ms0:", 0);
             core->canonical_pending_seconds = 0;
         }
@@ -311,12 +322,18 @@ int tracker_core_shutdown(TrackerCore *core) {
     /* Trigger consolidation on shutdown only if a game was active */
     if (core->is_game_active) {
         ConsolidatorContext cctx;
-        if (journal_consolidator_init(&cctx, core->db_dir, core->journals_dir) == GDIARY_OK) {
-            journal_consolidator_run(&cctx);
+        int init_res = journal_consolidator_init(&cctx, core->db_dir, core->journals_dir);
+        if (init_res == GDIARY_OK) {
+            int run_res = journal_consolidator_run(&cctx);
+            if (run_res != GDIARY_OK && res == GDIARY_OK) {
+                res = run_res;
+            }
+        } else if (res == GDIARY_OK) {
+            res = init_res;
         }
     }
 
     core->is_initialized = 0;
     core->is_game_active = 0;
-    return GDIARY_OK;
+    return res;
 }

@@ -60,23 +60,22 @@ static u32 calc_file_crc(const char *path, u32 *out_size) {
         return 0;
     }
 
-    u8 *buf = (u8 *)malloc((size_t)sz);
-    if (!buf) {
-        sceIoClose(fd);
-        return 0;
-    }
-
     sceIoLseek(fd, 0, PSP_SEEK_SET);
-    int rd = sceIoRead(fd, buf, (SceSize)sz);
+    u8 chunk[256];
+    u32 crc = 0;
+    SceOff total_rd = 0;
+    int rd;
+    while ((rd = sceIoRead(fd, chunk, sizeof(chunk))) > 0) {
+        crc = crc32_le(crc, chunk, (size_t)rd);
+        total_rd += rd;
+    }
     sceIoClose(fd);
 
-    u32 crc = 0;
-    if (rd == (int)sz) {
-        crc = journal_calc_crc32(buf, (size_t)sz);
+    if (total_rd == sz) {
         if (out_size) *out_size = (u32)sz;
+        return crc;
     }
-    free(buf);
-    return crc;
+    return 0;
 }
 
 static int copy_rec_file(const char *src, const char *dst) {
@@ -189,38 +188,45 @@ int recovery_manager_check_and_recover(const char *db_dir,
 
     /* Check Step 1: games.dat and sessions.dat internal coherence */
     int db_consistent = 0;
+    char incoherence_reason[128] = "unknown";
     RecGameHeader g_header;
     memset(&g_header, 0, sizeof(g_header));
 
     SceUID gfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
-    if (gfd >= 0) {
+    if (gfd < 0) {
+        snprintf(incoherence_reason, sizeof(incoherence_reason), "games.dat open failed fd=%d", gfd);
+    } else {
         int rd = sceIoRead(gfd, &g_header, sizeof(RecGameHeader));
         sceIoClose(gfd);
 
-        if (rd == sizeof(RecGameHeader) && g_header.magic == 0x444D4147) {
+        if (rd != sizeof(RecGameHeader) || g_header.magic != 0x444D4147) {
+            snprintf(incoherence_reason, sizeof(incoherence_reason), "games.dat header invalid rd=%d magic=0x%08X", rd, (unsigned int)g_header.magic);
+        } else {
             u32 sess_crc = 0;
             int has_legit = 0;
             int chk = journal_consolidator_check_psp_additions(sessions_path, g_header.paired_sessions_crc, &sess_crc, &has_legit);
 
-            if (chk == GDIARY_OK) {
-                if (sess_crc == g_header.paired_sessions_crc || has_legit) {
-                    db_consistent = 1;
-                    if (has_legit && sess_crc != g_header.paired_sessions_crc) {
-                        /* Update paired_sessions_crc in games.dat header */
-                        g_header.paired_sessions_crc = sess_crc;
-                        g_header.checksum = calculate_generic_checksum(&g_header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
-                        SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
-                        if (gwfd >= 0) {
-                            sceIoLseek(gwfd, 0, PSP_SEEK_SET);
+            if (chk != GDIARY_OK) {
+                snprintf(incoherence_reason, sizeof(incoherence_reason), "check_psp_additions failed chk=%d paired_crc=0x%08X", chk, (unsigned int)g_header.paired_sessions_crc);
+            } else if (sess_crc != g_header.paired_sessions_crc && !has_legit) {
+                snprintf(incoherence_reason, sizeof(incoherence_reason), "desync: sess_crc=0x%08X paired_crc=0x%08X has_legit=0", (unsigned int)sess_crc, (unsigned int)g_header.paired_sessions_crc);
+            } else {
+                db_consistent = 1;
+                if (has_legit && sess_crc != g_header.paired_sessions_crc) {
+                    /* Update paired_sessions_crc in games.dat header */
+                    g_header.paired_sessions_crc = sess_crc;
+                    g_header.checksum = calculate_generic_checksum(&g_header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
+                    SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
+                    if (gwfd >= 0) {
+                        sceIoLseek(gwfd, 0, PSP_SEEK_SET);
+                        sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
+                        SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
+                        if (fsz > (SceOff)sizeof(RecGameHeader)) {
+                            sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
                             sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
-                            SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
-                            if (fsz > (SceOff)sizeof(RecGameHeader)) {
-                                sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
-                                sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
-                            }
-                            sceIoClose(gwfd);
-                            sceIoSync("ms0:", 0);
                         }
+                        sceIoClose(gwfd);
+                        sceIoSync("ms0:", 0);
                     }
                 }
             }
@@ -362,7 +368,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
 
                 out_result->status = RECOVERY_TIER2_RESTORE;
                 out_result->generation_id = bman.generation_id;
-                snprintf(out_result->details, sizeof(out_result->details), "Tier 2 restored from backup gen %u", (unsigned int)bman.generation_id);
+                snprintf(out_result->details, sizeof(out_result->details), "Tier 2 restored from backup gen %u [reason: %s]", (unsigned int)bman.generation_id, incoherence_reason);
                 return GDIARY_OK;
             }
         }
@@ -392,7 +398,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
             out_result->generation_id = cctx.current_generation;
             out_result->games_count = cctx.games_updated;
             out_result->sessions_count = cctx.sessions_consolidated;
-            snprintf(out_result->details, sizeof(out_result->details), "Tier 3 rebuild from journals completed (Gen %u)", (unsigned int)cctx.current_generation);
+            snprintf(out_result->details, sizeof(out_result->details), "Tier 3 rebuild from journals completed (Gen %u) [reason: %s]", (unsigned int)cctx.current_generation, incoherence_reason);
             return GDIARY_OK;
         }
     }
@@ -401,6 +407,6 @@ int recovery_manager_check_and_recover(const char *db_dir,
     do_clean_init(games_path, sessions_path, manifest_path);
     out_result->status = RECOVERY_CLEAN_INIT;
     out_result->generation_id = 1;
-    snprintf(out_result->details, sizeof(out_result->details), "Clean database initialized");
+    snprintf(out_result->details, sizeof(out_result->details), "Clean database initialized [reason: %s]", incoherence_reason);
     return GDIARY_OK;
 }

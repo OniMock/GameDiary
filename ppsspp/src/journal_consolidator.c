@@ -128,23 +128,20 @@ int journal_consolidator_check_psp_additions(const char *sessions_path,
         return GDIARY_ERR_CORRUPT;
     }
 
-    u8 *buf = (u8 *)malloc((size_t)file_size);
-    if (!buf) {
-        sceIoClose(fd);
-        return GDIARY_ERR_NOMEM;
-    }
-
     sceIoLseek(fd, 0, PSP_SEEK_SET);
-    int rd = sceIoRead(fd, buf, (SceSize)file_size);
+    u8 chunk[256];
+    u32 actual_crc = 0;
+    SceOff total_rd = 0;
+    int rd;
+    while ((rd = sceIoRead(fd, chunk, sizeof(chunk))) > 0) {
+        actual_crc = crc32_le(actual_crc, chunk, (size_t)rd);
+        total_rd += rd;
+    }
     sceIoClose(fd);
 
-    if (rd != (int)file_size) {
-        free(buf);
+    if (total_rd != file_size) {
         return GDIARY_ERR_IO;
     }
-
-    u32 actual_crc = journal_calc_crc32(buf, (size_t)file_size);
-    free(buf);
 
     *out_updated_crc = actual_crc;
     if (actual_crc == expected_crc) {
@@ -195,23 +192,22 @@ static u32 get_file_crc(const char *path, u32 *out_size) {
         return 0;
     }
 
-    u8 *buf = (u8 *)malloc((size_t)sz);
-    if (!buf) {
-        sceIoClose(fd);
-        return 0;
-    }
-
     sceIoLseek(fd, 0, PSP_SEEK_SET);
-    int rd = sceIoRead(fd, buf, (SceSize)sz);
+    u8 chunk[256];
+    u32 crc = 0;
+    SceOff total_rd = 0;
+    int rd;
+    while ((rd = sceIoRead(fd, chunk, sizeof(chunk))) > 0) {
+        crc = crc32_le(crc, chunk, (size_t)rd);
+        total_rd += rd;
+    }
     sceIoClose(fd);
 
-    u32 crc = 0;
-    if (rd == (int)sz) {
-        crc = journal_calc_crc32(buf, (size_t)sz);
+    if (total_rd == sz) {
         if (out_size) *out_size = (u32)sz;
+        return crc;
     }
-    free(buf);
-    return crc;
+    return 0;
 }
 
 static void append_or_update_session(const char *sessions_path, const RawSessionEntry *se, u32 *out_new_count) {

@@ -5,6 +5,7 @@
  */
 
 #include "icon_capture.h"
+#include "plugin_config.h"
 #include "common/utils.h"
 #include "common/models.h"
 #include <pspkernel.h>
@@ -29,6 +30,11 @@ static int is_valid_png_file(const char *path) {
 int ppsspp_capture_icon(const char *game_id, u8 category, const char *icons_dir, const char *file_path) {
     if (!game_id || game_id[0] == '\0' || !icons_dir) {
         return -1;
+    }
+
+    /* Check if icon capture is enabled in user configuration (plugin.dat) */
+    if (!plugin_config_get()->icon_enabled) {
+        return 0;
     }
 
     /* Sanitize ID by stripping hyphens (e.g. ULUS-10160 -> ULUS10160) */

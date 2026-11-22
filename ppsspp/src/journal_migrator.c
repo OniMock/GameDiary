@@ -70,28 +70,22 @@ int journal_migrator_run(const char *legacy_path,
         return GDIARY_ERR_INVALID_ARG;
     }
 
-    u8 *src_bytes = (u8 *)malloc((size_t)file_size);
-    if (!src_bytes) {
-        sceIoClose(lfd);
-        return GDIARY_ERR_NOMEM;
-    }
-
     sceIoLseek(lfd, 0, PSP_SEEK_SET);
-    int total_read = sceIoRead(lfd, src_bytes, (SceSize)file_size);
-    sceIoClose(lfd);
 
-    if (total_read != (int)file_size) {
-        free(src_bytes);
-        return GDIARY_ERR_IO;
-    }
-
-    u32 src_crc = journal_calc_crc32(src_bytes, (size_t)file_size);
+    u32 src_crc = 0;
     u32 count = (u32)(file_size / LEGACY_V1_RECORD_SIZE);
     u32 migrated_count = 0;
+    SceOff total_read = 0;
 
     for (u32 i = 0; i < count; i++) {
         LegacyV1Record rec;
-        memcpy(&rec, src_bytes + (i * LEGACY_V1_RECORD_SIZE), sizeof(LegacyV1Record));
+        int rd = sceIoRead(lfd, &rec, sizeof(LegacyV1Record));
+        if (rd != (int)sizeof(LegacyV1Record)) {
+            sceIoClose(lfd);
+            return GDIARY_ERR_IO;
+        }
+        total_read += rd;
+        src_crc = crc32_le(src_crc, (const u8 *)&rec, sizeof(LegacyV1Record));
 
         if (rec.magic != LEGACY_V1_MAGIC) continue;
         u32 rec_crc = journal_calc_crc32(&rec, 28);
@@ -132,7 +126,22 @@ int journal_migrator_run(const char *legacy_path,
         journal_engine_close(&engine);
     }
 
-    free(src_bytes);
+    if (total_read < file_size) {
+        u8 tail[32];
+        SceOff remaining = file_size - total_read;
+        while (remaining > 0) {
+            SceSize to_read = (remaining > (SceOff)sizeof(tail)) ? (SceSize)sizeof(tail) : (SceSize)remaining;
+            int rd = sceIoRead(lfd, tail, to_read);
+            if (rd <= 0) {
+                sceIoClose(lfd);
+                return GDIARY_ERR_IO;
+            }
+            src_crc = crc32_le(src_crc, tail, (size_t)rd);
+            remaining -= rd;
+        }
+    }
+
+    sceIoClose(lfd);
 
     /* Write MigrationReceipt */
     MigrationReceipt receipt;

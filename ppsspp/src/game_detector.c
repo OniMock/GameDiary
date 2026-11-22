@@ -455,6 +455,7 @@ int game_detector_probe_active_pbp(DetectedGameInfo *out_info) {
         "host0:/",
         "",
         "ms0:/PSP/GAME/",
+        "ms0:/PSP/APP/",
         NULL
     };
 
@@ -475,10 +476,10 @@ int game_detector_probe_active_pbp(DetectedGameInfo *out_info) {
                     snprintf(full_pbp, sizeof(full_pbp), "%s", entry.d_name);
                 }
                 add_pbp_candidate(candidates, &cand_count, full_pbp, has_module ? active_mod : NULL);
-            } else if (strcmp(dir_path, "ms0:/PSP/GAME/") == 0 && entry.d_name[0] != '.') {
-                /* Check EBOOT.PBP in subdirectories of ms0:/PSP/GAME/ */
+            } else if ((strcmp(dir_path, "ms0:/PSP/GAME/") == 0 || strcmp(dir_path, "ms0:/PSP/APP/") == 0) && entry.d_name[0] != '.') {
+                /* Check EBOOT.PBP in subdirectories of ms0:/PSP/GAME/ or ms0:/PSP/APP/ */
                 char sub_eboot[512];
-                snprintf(sub_eboot, sizeof(sub_eboot), "ms0:/PSP/GAME/%s/EBOOT.PBP", entry.d_name);
+                snprintf(sub_eboot, sizeof(sub_eboot), "%s%s/EBOOT.PBP", dir_path, entry.d_name);
                 add_pbp_candidate(candidates, &cand_count, sub_eboot, has_module ? active_mod : NULL);
             }
             memset(&entry, 0, sizeof(entry));

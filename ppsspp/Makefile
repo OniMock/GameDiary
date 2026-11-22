@@ -13,6 +13,7 @@ OBJS = src/main.o src/poc_tests.o \
        src/journal_migrator.o \
        src/icon_capture.o \
        src/tracker_core.o \
+       src/plugin_config.o \
        ../src/common/storage.o \
        ../src/common/utils.o
 
