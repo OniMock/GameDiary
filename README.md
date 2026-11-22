@@ -228,18 +228,21 @@ Ensure you have the latest release downloaded from the [Releases](https://github
 
 ### 3. Installing on PPSSPP (Emulator)
 
-GameDiary features a dedicated tracking plugin specifically designed for PPSSPP: `GameDiaryPPSSPP.prx`.
+GameDiary features an all-in-one release package specifically designed for PPSSPP: `GameDiaryPPSSPP.zip`. It bundles both the dedicated background tracking plugin (`GameDiaryPPSSPP.prx`) and the visualizer app (`EBOOT.PBP`).
 
-1. Locate your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP home directory).
-2. Create the plugin directory if it does not exist: `PSP/PLUGINS/GameDiaryPPSSPP/`.
-3. Copy `GameDiaryPPSSPP.prx` into `PSP/PLUGINS/GameDiaryPPSSPP/`.
+1. Download `GameDiaryPPSSPP.zip` from the [Releases](https://github.com/OniMock/GameDiary/releases) page.
+2. Locate your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP home directory).
+3. Extract `GameDiaryPPSSPP.zip` directly into your Memory Stick directory.
+   - This automatically installs:
+     - Plugin: `PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx` (and `plugin.ini`)
+     - App: `PSP/GAME/GameDiary/EBOOT.PBP`
 4. Enable the plugin:
    - Add the following line to `PSP/PLUGINS/game.txt`:
      ```text
      ms0:/PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx 1
      ```
    - (Optional) You can also enable or inspect plugins directly in PPSSPP under **Settings > Tools > Developer Tools > Load custom plugins**.
-5. The viewer application (`EBOOT.PBP`) can also be placed into `PSP/GAME/GameDiary/` to visualize your gaming statistics directly inside PPSSPP.
+5. Launch **GameDiary** from PPSSPP's homebrew list to view your playtime statistics and charts anytime!
 
 ---
 
