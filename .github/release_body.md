@@ -14,9 +14,9 @@ New version available.
   - **Why use it?** It generates detailed step-by-step text logs in `ms0:/PSP/COMMON/GameDiary/debug-DD-MM-YYYY.txt`.
   - **When is it useful?** If the plugin fails to read a Game ID, crashes, or playtime isn't saving, these logs will tell us exactly where and why it failed.
 
-- **GameDiaryPPSSPP.zip** (PPSSPP Plugin) - Dedicated background tracking plugin for the PPSSPP emulator (PC/Android/iOS/macOS).
+- **GameDiaryPPSSPP.zip** (PPSSPP Plugin + App) - Complete all-in-one package for the PPSSPP emulator (dedicated tracking PRX + viewer EBOOT).
   https://github.com/REPO_PLACEHOLDER/releases/download/TAG_PLACEHOLDER/GameDiaryPPSSPP.zip
-  - **Why use it?** Built specifically for PPSSPP with non-allocating streaming I/O, cooperative shutdown sync, and zero emulator overhead.
+  - **Why use it?** Built specifically for PPSSPP with non-allocating streaming I/O, cooperative shutdown sync, and zero emulator overhead. Includes both the background tracker plugin and the stats viewer application.
 
 ---
 
@@ -90,14 +90,19 @@ PSP/
 
 ### 💻 PPSSPP (Emulator)
 
+`GameDiaryPPSSPP.zip` comes pre-packaged with both the dedicated tracking plugin and the viewer application.
+
 1. Extract `GameDiaryPPSSPP.zip` into your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP data directory).
+   - This automatically places:
+     - Plugin: `PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx`
+     - App: `PSP/GAME/GameDiary/EBOOT.PBP`
 2. Enable the plugin:
    - Add the following line to `PSP/PLUGINS/game.txt`:
      ```text
      ms0:/PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx 1
      ```
    - (Optional) You can also enable or inspect plugins directly in PPSSPP under **Settings > Tools > Developer Tools > Load custom plugins**.
-3. (Optional) Copy `EBOOT.PBP` (from `GameDiary.zip`) into `PSP/GAME/GameDiary/EBOOT.PBP` to run the stats viewer inside PPSSPP.
+3. Launch **GameDiary** from PPSSPP's games menu to browse your stats and charts anytime.
 
 ---
 

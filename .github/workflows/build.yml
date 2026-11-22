@@ -172,8 +172,10 @@ jobs:
       - name: Prepare PPSSPP artifact
         run: |
           mkdir -p release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP
+          mkdir -p release_ppsspp/PSP/GAME/GameDiary
           cp ppsspp/GameDiaryPPSSPP.prx release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
           cp ppsspp/plugin.ini release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
+          cp EBOOT.PBP release_ppsspp/PSP/GAME/GameDiary/EBOOT.PBP
 
           cd release_ppsspp
           echo "📂 PPSSPP structure:"
