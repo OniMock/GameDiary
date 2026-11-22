@@ -9,6 +9,7 @@ on:
       - 'include/**'
       - 'lib/**'
       - 'tests/**'
+      - 'ppsspp/**'
       - 'Makefile*'
       - '.github/workflows/**'
   pull_request:
@@ -49,6 +50,9 @@ jobs:
         run: |
           make -f tests/Makefile clean
           make -f tests/Makefile test
+          make -C ppsspp/tests clean
+          make -C ppsspp/tests
+          ./ppsspp/tests/test_runner
 
       # -------------------------------------------------------
       # 🛠️ Build
@@ -150,6 +154,38 @@ jobs:
           name: GameDiaryDebug
           path: release_debug/
 
+      # -------------------------------------------------------
+      # 🛠️ Build PPSSPP Plugin
+      # -------------------------------------------------------
+      - name: Build PPSSPP Plugin
+        run: |
+          export PSPSDK=$(psp-config --pspsdk-path)
+          export PSPDEV=$(psp-config --pspdev-path)
+          export PATH=$PATH:$PSPDEV/bin
+
+          make -C ppsspp clean || true
+          make -C ppsspp
+
+      # -------------------------------------------------------
+      # 📦 Prepare PPSSPP artifact
+      # -------------------------------------------------------
+      - name: Prepare PPSSPP artifact
+        run: |
+          mkdir -p release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP
+          cp ppsspp/GameDiaryPPSSPP.prx release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
+          cp ppsspp/plugin.ini release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
+
+          cd release_ppsspp
+          echo "📂 PPSSPP structure:"
+          find . -type f -exec ls -lh {} \;
+          cd ..
+
+      - name: Upload PPSSPP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GameDiaryPPSSPP
+          path: release_ppsspp/
+
   # ===========================================================
   # 🚀 AUTOMATIC RELEASE
   # ===========================================================
@@ -245,6 +281,22 @@ jobs:
           echo "📦 Release Debug ZIP:"
           unzip -l GameDiaryDebug.zip
 
+      - name: Download PPSSPP artifact
+        if: steps.check_tag.outputs.exists == 'false'
+        uses: actions/download-artifact@v4
+        with:
+          name: GameDiaryPPSSPP
+          path: artifact_ppsspp/
+
+      - name: Repack PPSSPP ZIP
+        if: steps.check_tag.outputs.exists == 'false'
+        run: |
+          cd artifact_ppsspp
+          zip -r ../GameDiaryPPSSPP.zip .
+          cd ..
+          echo "📦 Release PPSSPP ZIP:"
+          unzip -l GameDiaryPPSSPP.zip
+
       # -------------------------------------------------------
       # 📝 Generate Changelog
       # -------------------------------------------------------
@@ -328,6 +380,7 @@ jobs:
           files: |
             GameDiary.zip
             GameDiaryDebug.zip
+            GameDiaryPPSSPP.zip
             version.json
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
