@@ -366,15 +366,15 @@ static int validate_external_database(const char *games_path, const char *sessio
                     }
                 }
                 if (!found) {
+                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "orphan session %u references non-existent game_uid %u", (unsigned int)s, (unsigned int)se->game_uid);
                     free(sbuf);
                     if (valid_uids) free(valid_uids);
-                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "orphan session %u references non-existent game_uid %u", (unsigned int)s, (unsigned int)se->game_uid);
                     return GDIARY_ERR_CORRUPT;
                 }
                 if (se->duration >= 1000000000U) {
+                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "session %u duration sanity failed (%u)", (unsigned int)s, (unsigned int)se->duration);
                     free(sbuf);
                     if (valid_uids) free(valid_uids);
-                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "session %u duration sanity failed (%u)", (unsigned int)s, (unsigned int)se->duration);
                     return GDIARY_ERR_CORRUPT;
                 }
             }
@@ -564,7 +564,6 @@ int recovery_manager_check_and_recover(const char *db_dir,
     snprintf(sessions_restoring, sizeof(sessions_restoring), "%s/sessions.restoring", db);
 
     /* Check Step 1: games.dat and sessions.dat internal coherence */
-    int db_consistent = 0;
     char incoherence_reason[128] = "unknown";
     RecGameHeader g_header;
     memset(&g_header, 0, sizeof(g_header));
@@ -603,7 +602,6 @@ int recovery_manager_check_and_recover(const char *db_dir,
                 } else if (sess_crc != g_header.paired_sessions_crc && !has_legit) {
                     snprintf(incoherence_reason, sizeof(incoherence_reason), "desync: sess_crc=0x%08X paired_crc=0x%08X has_legit=0", (unsigned int)sess_crc, (unsigned int)g_header.paired_sessions_crc);
                 } else {
-                    db_consistent = 1;
                     if (has_legit && sess_crc != g_header.paired_sessions_crc) {
                         /* Update paired_sessions_crc in games.dat header */
                         g_header.paired_sessions_crc = sess_crc;
@@ -797,7 +795,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
                     sceIoClose(srfd);
                     if (ssz > 0) out_result->sessions_count = (u32)(ssz / sizeof(RecSessionEntry));
                 }
-                snprintf(out_result->details, sizeof(out_result->details), "Tier 2 restored from backup gen %u [reason: %s]", (unsigned int)bman.generation_id, incoherence_reason);
+                snprintf(out_result->details, sizeof(out_result->details), "Tier 2 restored from backup gen %u [reason: %.70s]", (unsigned int)bman.generation_id, incoherence_reason);
                 return GDIARY_OK;
             }
         }
@@ -827,7 +825,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
             out_result->generation_id = cctx.current_generation;
             out_result->games_count = cctx.games_updated;
             out_result->sessions_count = cctx.sessions_consolidated;
-            snprintf(out_result->details, sizeof(out_result->details), "Tier 3 rebuild from journals completed (Gen %u) [reason: %s]", (unsigned int)cctx.current_generation, incoherence_reason);
+            snprintf(out_result->details, sizeof(out_result->details), "Tier 3 rebuild from journals completed (Gen %u) [reason: %.55s]", (unsigned int)cctx.current_generation, incoherence_reason);
             return GDIARY_OK;
         }
     }
@@ -836,6 +834,6 @@ int recovery_manager_check_and_recover(const char *db_dir,
     do_clean_init(games_path, sessions_path, manifest_path);
     out_result->status = RECOVERY_CLEAN_INIT;
     out_result->generation_id = 1;
-    snprintf(out_result->details, sizeof(out_result->details), "Clean database initialized [reason: %s]", incoherence_reason);
+    snprintf(out_result->details, sizeof(out_result->details), "Clean database initialized [reason: %.80s]", incoherence_reason);
     return GDIARY_OK;
 }

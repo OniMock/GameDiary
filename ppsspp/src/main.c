@@ -119,7 +119,7 @@ static int tracker_thread_entry(SceSize args, void *argp) {
         }
         if (res == GDIARY_OK && info.is_identified) {
             detected = 1;
-            char msg[256];
+            char msg[512];
             snprintf(msg, sizeof(msg), "[GameDiaryPPSSPP] Detected game: id=%s title='%s' path=%s hb=%d uid=0x%08X\n",
                      info.game_id, info.game_title, info.found_pbp_path, info.is_homebrew, (unsigned int)info.game_uid);
             tracker_log(msg);
