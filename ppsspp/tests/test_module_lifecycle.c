@@ -1355,6 +1355,49 @@ TEST_CASE(test_host_sequence_cpu_shutdown_frees_stack_before_io_sync_triggers_ua
     ASSERT_EQ(s_host_async_io.uaf_detected, 1);
 }
 
+TEST_CASE(test_gamediary_self_exclusion_skips_recovery) {
+    mock_vfs_reset();
+    mock_thread_evf_reset();
+
+    /* Set active module to "GameDiaryApp" */
+    SceKernelModuleInfo mods[2];
+    memset(mods, 0, sizeof(mods));
+    strncpy(mods[0].name, "GameDiaryApp", sizeof(mods[0].name) - 1);
+    mods[0].text_size = 500000;
+    mock_set_active_modules(mods, 1);
+
+    /* Stage custom database content */
+    const char *custom_data = "GAMEDIARY_LOCAL_BACKUP_CONTENT";
+    mock_vfs_write_file("ms0:/PSP/COMMON/GameDiary/db/games.dat", custom_data, strlen(custom_data));
+
+    /* Start module */
+    ASSERT_EQ(module_start(0, NULL), 0);
+    SceUID evid = main_test_get_evid();
+    ASSERT_TRUE(evid > 0);
+
+    /* Set event flag stop signal and g_running = 0 to let entry terminate gracefully */
+    sceKernelSetEventFlag(evid, 1);
+    main_test_set_running(0);
+
+    int worker_ret = main_test_tracker_thread_entry(0, NULL);
+    ASSERT_EQ(worker_ret, 0);
+
+    /* games.dat must be completely untouched */
+    size_t g_sz = mock_vfs_get_file_size("ms0:/PSP/COMMON/GameDiary/db/games.dat");
+    ASSERT_EQ(g_sz, strlen(custom_data));
+    char read_buf[64];
+    memset(read_buf, 0, sizeof(read_buf));
+    mock_vfs_read_file("ms0:/PSP/COMMON/GameDiary/db/games.dat", read_buf, sizeof(read_buf) - 1, NULL);
+    ASSERT_STR_EQ(read_buf, custom_data);
+
+    /* consolidation.manifest must NOT exist */
+    ASSERT_FALSE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/db/consolidation.manifest"));
+
+    /* Stop module */
+    ASSERT_EQ(module_stop(0, NULL), 0);
+    mock_reset_active_modules();
+}
+
 void run_module_lifecycle_tests(void) {
     RUN_TEST(test_shutdown_while_worker_waiting_normal_interval);
     RUN_TEST(test_shutdown_while_worker_executes_tick);
@@ -1399,4 +1442,5 @@ void run_module_lifecycle_tests(void) {
     RUN_TEST(test_host_sequence_prx_unload_preserves_stack_safe);
     RUN_TEST(test_host_sequence_load_exec_frees_stack_before_io_sync_triggers_uaf);
     RUN_TEST(test_host_sequence_cpu_shutdown_frees_stack_before_io_sync_triggers_uaf);
+    RUN_TEST(test_gamediary_self_exclusion_skips_recovery);
 }
