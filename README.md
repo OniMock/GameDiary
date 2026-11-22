@@ -5,7 +5,7 @@
 [![codecov](https://codecov.io/gh/OniMock/GameDiary/branch/main/graph/badge.svg)](https://codecov.io/gh/OniMock/GameDiary)
 [![Version](https://img.shields.io/github/v/tag/OniMock/GameDiary?label=Version)](https://github.com/OniMock/GameDiary/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![Platform: PSP](https://img.shields.io/badge/Platform-PSP-informational.svg)](https://en.wikipedia.org/wiki/PlayStation_Portable)
+[![Platform: PSP & PPSSPP](https://img.shields.io/badge/Platform-PSP%20%7C%20PPSSPP-informational.svg)](https://www.ppsspp.org/)
 
 ![Language: C](https://img.shields.io/badge/Language-C-orange.svg)
 [![Official Website](https://img.shields.io/badge/Official_Website-GameDiary_PSP-111111?style=flat&logo=firefoxbrowser&logoColor=white)](https://gamediary.onimock.com/)
@@ -57,15 +57,16 @@
 
 ## <a id="overview"></a>Overview
 
-**GameDiary** is a background kernel-mode plugin (PRX) and a premium user-mode application (EBOOT) for the PlayStation Portable (PSP).
+**GameDiary** is a background tracking plugin (PRX) and a premium user-mode application (EBOOT) for the PlayStation Portable (PSP) and the **PPSSPP emulator**.
 
-It exists to give PSP power-users modern, console-like play tracking capabilities. GameDiary automatically monitors the games you play (both native PSP titles and PS1 classics via POPS), records your session lengths, extracts the game icons behind the scenes, and presents all your gaming statistics in a beautiful, modern, and fluid UI.
+It exists to give retro handheld power-users modern, console-like play tracking capabilities. GameDiary automatically monitors the games you play (native PSP titles, homebrews, and PS1 classics via POPS), records your session lengths, extracts the game icons behind the scenes, and presents all your gaming statistics in a beautiful, modern, and fluid UI on real hardware as well as on PC/Android via PPSSPP.
 
 **Key Benefits:**
 
-- Never lose track of your gaming hours.
+- Never lose track of your gaming hours across real PSP hardware and PPSSPP.
 - Revisit your gaming history via rich, data-driven graphs.
-- Works entirely in the background without affecting game performance.
+- Works entirely in the background without affecting game or emulator performance.
+- Seamlessly export your history to JSON or sync directly to the web companion using on-screen QR codes.
 
 ---
 
@@ -74,19 +75,20 @@ It exists to give PSP power-users modern, console-like play tracking capabilitie
 ### Core
 
 - **Seamless Background Tracking**: Minimal footprint kernel plugin starts silently with your games and records your playtime accurately.
-- **Automatic Icon Management**: Automatically extracts `ICON0.PNG`
-  from EBOOTs and ISOs for a rich visual diary without manual scraping.
+- **Dedicated PPSSPP Support**: Features an optimized tracking plugin (`GameDiaryPPSSPP.prx`) specifically engineered for the PPSSPP emulator, utilizing non-allocating streaming I/O, cooperative shutdown barriers, and instant session consolidation.
+- **Automatic Icon Management**: Automatically extracts `ICON0.PNG` from EBOOTs and ISOs for a rich visual diary without manual scraping.
 
 ### UI / UX
 
 - **Premium User Interface**: Fluid carousel navigation, smooth transitions, depth-sorted overlapping icons, and dynamic backgrounds designed to feel like a native PSP OS experience.
 - **Detailed Play Statistics**: View individual playtime for every game, total accumulated playtime across your entire library, session history, and detailed activity graphs.
 - **Clean and Scalable Text Rendering**: Sharp and readable interface text at any size with full support for multiple languages and character sets.
+- **Direct Web Sync & QR Codes**: Instant web export with on-screen QR codes linking directly to the companion web app at [gamediary.onimock.com](https://gamediary.onimock.com/).
 
 ### System
 
 - **Global Internationalization (i18n)**: Fully localized in English, Spanish, Portuguese, Russian, German, French, Italian, Japanese and Chinese with automatic language detection based on PSP system settings.
-- **POPS Compatibility**: Reliable tracking and icon parsing for PlayStation 1 classics running via the official emulator.
+- **POPS & Homebrew Compatibility**: Reliable tracking and icon parsing for PlayStation 1 classics (POPS) and homebrew EBOOTs.
 
 ---
 
@@ -136,7 +138,7 @@ Export and share high-resolution aesthetic graphic cards of your gaming journey:
 The entire web platform is natively localized in 9 languages with automatic detection: **English, Portuguese (pt-BR), Spanish, German, French, Italian, Simplified Chinese, Japanese, and Russian**.
 
 > [!TIP]
-> Go to **Settings > Backup > Export** in the PSP app to generate the `backup.json` needed for the web tools and stats dashboard.
+> Go to **Settings > Backup** in the app to generate `backup.json` for manual web upload, or select **Export Web** to generate a direct on-screen QR Code that instantly links and transfers your data to the web tools.
 
 ## <a id="screenshots--ui"></a>Screenshots / UI
 
@@ -224,6 +226,21 @@ Ensure you have the latest release downloaded from the [Releases](https://github
 2. Navigate to `ms0:/PSP/GAME/`.
 3. Copy the `GameDiary` folder there. Your absolute path should look like `ms0:/PSP/GAME/GameDiary/EBOOT.PBP`.
 
+### 3. Installing on PPSSPP (Emulator)
+
+GameDiary features a dedicated tracking plugin specifically designed for PPSSPP: `GameDiaryPPSSPP.prx`.
+
+1. Locate your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP home directory).
+2. Create the plugin directory if it does not exist: `PSP/PLUGINS/GameDiaryPPSSPP/`.
+3. Copy `GameDiaryPPSSPP.prx` into `PSP/PLUGINS/GameDiaryPPSSPP/`.
+4. Enable the plugin:
+   - Add the following line to `PSP/PLUGINS/game.txt`:
+     ```text
+     ms0:/PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx 1
+     ```
+   - (Optional) You can also enable or inspect plugins directly in PPSSPP under **Settings > Tools > Developer Tools > Load custom plugins**.
+5. The viewer application (`EBOOT.PBP`) can also be placed into `PSP/GAME/GameDiary/` to visualize your gaming statistics directly inside PPSSPP.
+
 ---
 
 ## <a id="usage"></a>Usage
@@ -285,9 +302,13 @@ GameDiary/
 ├── Makefile                # Build orchestration
 ├── assets/                 # Icons, backgrounds, and font source files. Used resources for the application
 ├── assets-src/             # Editable source assets (e.g., SVGs, ICON0.png) used to build and export final application resources
-├── lib/                    # Third-party libraries and external dependencies
+├── lib/                    # Third-party libraries and external dependencies (qrcodegen, etc.)
 ├── obj/                    # Intermediate build files (.o) generated during compilation (not committed to the repository)
 ├── include/                # Shared headers and public APIs
+├── ppsspp/                 # Dedicated PPSSPP Emulator Plugin (PRX) & Test Suite
+│   ├── src/                # PPSSPP-optimized tracking, recovery and streaming I/O
+│   ├── include/            # PPSSPP plugin interfaces and config
+│   └── tests/              # 140 automated host tests with mock PSP kernel
 ├── src/
 │   ├── app/                # User-mode UI Application (EBOOT)
 │   │   ├── audio/          # Audio management
@@ -365,9 +386,20 @@ Alternatively, use the official Docker image to compile without setting up local
 docker run --rm -it -v "${PWD}:/workspace" pspdev/pspdev Make clean all
 ```
 
-### Running on Emulator
+### Running on Emulator (PPSSPP)
 
-The user-mode application can be tested using [PPSSPP](https://www.ppsspp.org/). Testing the kernel-plugin typically requires a real PSP, though specific module debugging can sometimes be simulated with advanced emulator setups.
+GameDiary provides first-class support for the [PPSSPP](https://www.ppsspp.org/) emulator across all platforms:
+- **Viewer Application (`EBOOT.PBP`)**: Runs natively out of the box in `PSP/GAME/GameDiary/`.
+- **Background Tracking Plugin (`GameDiaryPPSSPP.prx`)**: Tailored kernel PRX built specifically for PPSSPP's async I/O architecture and lifecycle, located in `ppsspp/`. To compile the PPSSPP plugin directly:
+  ```bash
+  cd ppsspp
+  make clean && make
+  ```
+- **PPSSPP Automated Test Suite**: 140 unit and regression tests verifying cooperative shutdown, non-allocating streaming I/O, CRC consistency, and boot recovery:
+  ```bash
+  cd ppsspp/tests
+  make clean && make && ./test_runner
+  ```
 
 ### Automated Testing & Code Coverage
 
@@ -423,6 +455,8 @@ The tracking system relies on kernel thread manipulation and syscall hooks to ca
 - [x] Network-based version checker.
 - [x] Expand UI features with Dark/Light Theme.
 - [x] Export stats to JSON/CSV for external use.
+- [x] Direct JSON export and on-screen QR Code synchronization to the official website (gamediary.onimock.com/tools).
+- [x] Dedicated PPSSPP emulator support with background tracking plugin (GameDiaryPPSSPP).
 - [x] Fix plugin for UMD games (GTA, etc).
 - [ ] Ongoing maintenance, fixes, and compatibility improvements.
 
