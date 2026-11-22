@@ -185,10 +185,12 @@ static void write_backup_manifest(const char *backup_manifest_path, u32 gen_id,
 
 static int validate_external_database(const char *games_path, const char *sessions_path,
                                       RecGameHeader *out_header, u32 *out_sess_crc,
+                                      u32 *out_sess_count,
                                       char *incoherence_reason, size_t reason_size) {
     if (!games_path || !sessions_path || !out_header || !out_sess_crc) return GDIARY_ERR_INVALID_ARG;
     memset(out_header, 0, sizeof(RecGameHeader));
     *out_sess_crc = 0;
+    if (out_sess_count) *out_sess_count = 0;
 
     SceUID gfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
     if (gfd < 0) {
@@ -320,6 +322,7 @@ static int validate_external_database(const char *games_path, const char *sessio
 
     /* 4. Validate sessions.dat & referential integrity */
     u32 sess_crc = 0;
+    u32 sess_count = 0;
     SceUID sfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
     if (sfd >= 0) {
         SceOff ssz = sceIoLseek(sfd, 0, PSP_SEEK_END);
@@ -350,7 +353,7 @@ static int validate_external_database(const char *games_path, const char *sessio
             }
 
             sess_crc = crc32_le(0, sbuf, (size_t)ssz);
-            u32 sess_count = (u32)(ssz / sizeof(RecSessionEntry));
+            sess_count = (u32)(ssz / sizeof(RecSessionEntry));
 
             /* Check referential integrity: every session's game_uid must exist in valid_uids */
             for (u32 s = 0; s < sess_count; s++) {
@@ -384,6 +387,7 @@ static int validate_external_database(const char *games_path, const char *sessio
     if (valid_uids) free(valid_uids);
     *out_header = prim_hdr;
     *out_sess_crc = sess_crc;
+    if (out_sess_count) *out_sess_count = sess_count;
     return GDIARY_OK;
 }
 
@@ -475,7 +479,13 @@ static int adopt_external_database_transactional(const char *db,
     }
     sceIoSync("ms0:", 0);
 
-    /* 5. Update headers in games.dat to officially bind to new generation & paired sessions CRC */
+    /* 5. Write official backup.manifest for new generation BEFORE modifying games.dat
+     * This ensures that if a crash occurs while updating games.dat headers, Tier 2
+     * recovery will restore the newly adopted data from gbak_final rather than rolling
+     * back to an older generation! */
+    write_backup_manifest(backup_manifest_path, new_gen, gbak_final, sbak_final);
+
+    /* 6. Update headers in games.dat to officially bind to new generation & paired sessions CRC */
     header->generation_id = new_gen;
     header->paired_sessions_crc = sess_crc;
     header->checksum = calculate_generic_checksum(header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
@@ -491,9 +501,6 @@ static int adopt_external_database_transactional(const char *db,
     }
     sceIoClose(gwfd);
     sceIoSync("ms0:", 0);
-
-    /* 6. Write official backup.manifest for new generation */
-    write_backup_manifest(backup_manifest_path, new_gen, gbak_final, sbak_final);
 
     /* 7. Write official consolidation.manifest for new generation */
     write_manifest(manifest_path, new_gen, games_path, sessions_path);
@@ -641,6 +648,12 @@ int recovery_manager_check_and_recover(const char *db_dir,
                     out_result->status = RECOVERY_STABLE_GEN;
                     out_result->generation_id = g_header.generation_id;
                     out_result->games_count = g_header.num_entries;
+                    SceUID sfd_cnt = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
+                    if (sfd_cnt >= 0) {
+                        SceOff ssz_cnt = sceIoLseek(sfd_cnt, 0, PSP_SEEK_END);
+                        sceIoClose(sfd_cnt);
+                        if (ssz_cnt > 0) out_result->sessions_count = (u32)(ssz_cnt / sizeof(RecSessionEntry));
+                    }
                     snprintf(out_result->details, sizeof(out_result->details), "Stable generation %u confirmed", (unsigned int)g_header.generation_id);
                     return GDIARY_OK;
                 }
@@ -649,7 +662,8 @@ int recovery_manager_check_and_recover(const char *db_dir,
                  * Run conservative deep validation to check if this is a legitimate external update. */
                 RecGameHeader valid_header;
                 u32 sess_crc = 0;
-                int val_res = validate_external_database(games_path, sessions_path, &valid_header, &sess_crc,
+                u32 sess_count = 0;
+                int val_res = validate_external_database(games_path, sessions_path, &valid_header, &sess_crc, &sess_count,
                                                          incoherence_reason, sizeof(incoherence_reason));
                 if (val_res == GDIARY_OK) {
                     u32 promoted_gen = 0;
@@ -662,6 +676,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
                         out_result->status = RECOVERY_STABLE_GEN;
                         out_result->generation_id = promoted_gen;
                         out_result->games_count = valid_header.num_entries;
+                        out_result->sessions_count = sess_count;
                         snprintf(out_result->details, sizeof(out_result->details), "Adopted valid external database (Gen %u)", (unsigned int)promoted_gen);
                         return GDIARY_OK;
                     } else {
@@ -768,6 +783,20 @@ int recovery_manager_check_and_recover(const char *db_dir,
 
                 out_result->status = RECOVERY_TIER2_RESTORE;
                 out_result->generation_id = bman.generation_id;
+                RecGameHeader rhdr;
+                SceUID grfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
+                if (grfd >= 0) {
+                    if (sceIoRead(grfd, &rhdr, sizeof(rhdr)) == sizeof(rhdr)) {
+                        out_result->games_count = rhdr.num_entries;
+                    }
+                    sceIoClose(grfd);
+                }
+                SceUID srfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
+                if (srfd >= 0) {
+                    SceOff ssz = sceIoLseek(srfd, 0, PSP_SEEK_END);
+                    sceIoClose(srfd);
+                    if (ssz > 0) out_result->sessions_count = (u32)(ssz / sizeof(RecSessionEntry));
+                }
                 snprintf(out_result->details, sizeof(out_result->details), "Tier 2 restored from backup gen %u [reason: %s]", (unsigned int)bman.generation_id, incoherence_reason);
                 return GDIARY_OK;
             }

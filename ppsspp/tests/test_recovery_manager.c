@@ -202,6 +202,16 @@ TEST_CASE(test_recovery_null_args) {
     ASSERT_EQ(recovery_manager_check_and_recover(NULL, NULL, NULL), GDIARY_ERR_INVALID_ARG);
 }
 
+static u32 helper_file_crc(const char *path) {
+    size_t sz = mock_vfs_get_file_size(path);
+    if (sz == 0) return 0;
+    u8 *buf = (u8 *)malloc(sz);
+    mock_vfs_read_file(path, buf, sz, NULL);
+    u32 c = crc32_le(0, buf, sz);
+    free(buf);
+    return c;
+}
+
 static u32 helper_calc_checksum(const void *data, size_t len, size_t skip_offset) {
     const u8 *bytes = (const u8 *)data;
     u32 hash = 0x811c9dc5; /* FNV-1a 32-bit offset basis */
@@ -324,6 +334,7 @@ TEST_CASE(test_recovery_external_with_existing_sessions) {
     ASSERT_EQ(res2.status, RECOVERY_STABLE_GEN);
     ASSERT_EQ(res2.generation_id, 2); /* Monotonically advanced to 2 */
     ASSERT_EQ(res2.games_count, 3);
+    ASSERT_EQ(res2.sessions_count, 5); /* Confirms session count reported accurately */
 
     /* Verify both Gen 1 and Gen 2 backups exist (preservation) */
     char gbak1[256], gbak2[256], sbak2[256], bman_path[256];
@@ -513,7 +524,7 @@ TEST_CASE(test_recovery_external_orphan_session) {
     ASSERT_EQ(res2.generation_id, 1);
 }
 
-TEST_CASE(test_recovery_external_interrupted_promotion) {
+TEST_CASE(test_recovery_external_interrupted_during_staging_snapshot) {
     mock_vfs_reset();
     const char *db = "ms0:/PSP/COMMON/GameDiary/db";
     const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
@@ -527,25 +538,151 @@ TEST_CASE(test_recovery_external_interrupted_promotion) {
     /* Stage valid external database with 3 games */
     helper_stage_external_db(db, 3, 0, 0, 0);
 
-    /* Simulate failure during snapshot promotion (rename failure) */
+    /* Simulate failure during staged copy */
     mock_set_fail_rename(1);
-
     RecoveryResult res2;
     int ret = recovery_manager_check_and_recover(db, jr, &res2);
     mock_set_fail_rename(0);
 
-    /* Promotion must abort safely */
+    /* Staging failure must leave games.gen_1.bak intact and clean .tmp */
     ASSERT_TRUE(ret != GDIARY_OK || res2.status == RECOVERY_TIER2_RESTORE);
-
-    /* Previous generation 1 backup must be completely intact */
     char gbak1[256], gbak2[256], gbak2_tmp[256];
     snprintf(gbak1, sizeof(gbak1), "%s/games.gen_1.bak", db);
     snprintf(gbak2, sizeof(gbak2), "%s/games.gen_2.bak", db);
     snprintf(gbak2_tmp, sizeof(gbak2_tmp), "%s/games.gen_2.bak.tmp", db);
-
     ASSERT_TRUE(mock_vfs_file_exists(gbak1));
     ASSERT_FALSE(mock_vfs_file_exists(gbak2));
-    ASSERT_FALSE(mock_vfs_file_exists(gbak2_tmp)); /* Temp files cleaned up */
+    ASSERT_FALSE(mock_vfs_file_exists(gbak2_tmp));
+
+    /* Next boot without failure successfully adopts the external database */
+    RecoveryResult res3;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res3), GDIARY_OK);
+    ASSERT_EQ(res3.status, RECOVERY_STABLE_GEN);
+    ASSERT_EQ(res3.generation_id, 2);
+}
+
+TEST_CASE(test_recovery_external_interrupted_after_snapshot_recovers_new_gen) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+
+    /* Establish generation 1 backup first */
+    helper_stage_external_db(db, 2, 0, 0, 0);
+    RecoveryResult res1;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res1), GDIARY_OK);
+    ASSERT_EQ(res1.generation_id, 1);
+
+    /* Stage external database with 152 games and 131 sessions */
+    helper_stage_external_db(db, 152, 131, 0, 0);
+
+    /* Stage snapshot games.gen_2.bak, sessions.gen_2.bak and backup.manifest (Gen 2) */
+    char gpath[256], spath[256], bman_path[256], gbak2[256], sbak2[256];
+    snprintf(gpath, sizeof(gpath), "%s/games.dat", db);
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    snprintf(bman_path, sizeof(bman_path), "%s/backup.manifest", db);
+    snprintf(gbak2, sizeof(gbak2), "%s/games.gen_2.bak", db);
+    snprintf(sbak2, sizeof(sbak2), "%s/sessions.gen_2.bak", db);
+
+    size_t g_sz = mock_vfs_get_file_size(gpath);
+    u8 *gbuf = (u8 *)malloc(g_sz);
+    mock_vfs_read_file(gpath, gbuf, g_sz, NULL);
+    mock_vfs_write_file(gbak2, gbuf, g_sz);
+    free(gbuf);
+
+    size_t s_sz = mock_vfs_get_file_size(spath);
+    u8 *sbuf = (u8 *)malloc(s_sz);
+    mock_vfs_read_file(spath, sbuf, s_sz, NULL);
+    mock_vfs_write_file(sbak2, sbuf, s_sz);
+    free(sbuf);
+
+    BackupManifest bman2;
+    memset(&bman2, 0, sizeof(bman2));
+    bman2.magic = BACKUP_MANIFEST_MAGIC;
+    bman2.format_version = 1;
+    bman2.manifest_size = BACKUP_MANIFEST_SIZE;
+    bman2.generation_id = 2;
+    bman2.games_size = (u32)g_sz;
+    bman2.sessions_size = (u32)s_sz;
+    bman2.games_bak_crc = helper_file_crc(gbak2);
+    bman2.sessions_bak_crc = helper_file_crc(sbak2);
+    u8 bmraw[64];
+    backup_manifest_pack(&bman2, bmraw);
+    mock_vfs_write_file(bman_path, bmraw, 64);
+
+    /* Corrupt games.dat headers as if power was lost during header write */
+    mock_vfs_write_file(gpath, "CORRUPT_HEADER_HALF_WRITTEN", 28);
+
+    /* Next recovery must detect corrupt games.dat, consult backup.manifest (Gen 2),
+     * and RESTORE the new imported data (Gen 2) from games.gen_2.bak! */
+    RecoveryResult res2;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res2), GDIARY_OK);
+    ASSERT_EQ(res2.status, RECOVERY_TIER2_RESTORE);
+    ASSERT_EQ(res2.generation_id, 2);
+    ASSERT_EQ(res2.games_count, 152);
+    ASSERT_EQ(res2.sessions_count, 131);
+
+    /* Destination files must now be restored to complete 152 games and 131 sessions */
+    ASSERT_EQ(mock_vfs_get_file_size(gpath), g_sz);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), s_sz);
+
+    /* Verify restored header num_entries */
+    GameRegistryHeader restored_hdr;
+    mock_vfs_read_file(gpath, &restored_hdr, sizeof(restored_hdr), NULL);
+    ASSERT_EQ(restored_hdr.num_entries, 152);
+}
+
+TEST_CASE(test_recovery_external_interrupted_before_consolidation_manifest) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+
+    /* Adopt external database to Gen 1 */
+    helper_stage_external_db(db, 2, 0, 0, 0);
+    RecoveryResult res1;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res1), GDIARY_OK);
+    ASSERT_EQ(res1.generation_id, 1);
+
+    /* Remove consolidation.manifest to simulate interruption before manifest write */
+    char mpath[256];
+    snprintf(mpath, sizeof(mpath), "%s/consolidation.manifest", db);
+    sceIoRemove(mpath);
+    ASSERT_FALSE(mock_vfs_file_exists(mpath));
+
+    /* Next boot: REC-09 detects stable Gen 1 matching backup.manifest and regenerates consolidation.manifest */
+    RecoveryResult res2;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res2), GDIARY_OK);
+    ASSERT_EQ(res2.status, RECOVERY_STABLE_GEN);
+    ASSERT_EQ(res2.generation_id, 1);
+    ASSERT_TRUE(mock_vfs_file_exists(mpath));
+}
+
+TEST_CASE(test_recovery_external_interrupted_during_consolidation_manifest) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+
+    /* Adopt external database to Gen 1 */
+    helper_stage_external_db(db, 2, 0, 0, 0);
+    RecoveryResult res1;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res1), GDIARY_OK);
+    ASSERT_EQ(res1.generation_id, 1);
+
+    /* Write corrupted consolidation.manifest (interrupted write) */
+    char mpath[256];
+    snprintf(mpath, sizeof(mpath), "%s/consolidation.manifest", db);
+    mock_vfs_write_file(mpath, "CORRUPT_MANIFEST_GARBAGE_BYTES_012345678901234567890123456789012", 64);
+
+    /* Next boot: REC-09 detects invalid manifest, regenerates valid consolidation.manifest */
+    RecoveryResult res2;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res2), GDIARY_OK);
+    ASSERT_EQ(res2.status, RECOVERY_STABLE_GEN);
+    ASSERT_EQ(res2.generation_id, 1);
+
+    ConsolidationManifest cman;
+    u8 mraw[64];
+    mock_vfs_read_file(mpath, mraw, 64, NULL);
+    ASSERT_EQ(consolidation_manifest_unpack(mraw, &cman), GDIARY_OK);
+    ASSERT_EQ(cman.generation_id, 1);
 }
 
 void run_recovery_manager_tests(void) {
@@ -562,5 +699,8 @@ void run_recovery_manager_tests(void) {
     RUN_TEST(test_recovery_external_invalid_checksum);
     RUN_TEST(test_recovery_external_duplicate_uid);
     RUN_TEST(test_recovery_external_orphan_session);
-    RUN_TEST(test_recovery_external_interrupted_promotion);
+    RUN_TEST(test_recovery_external_interrupted_during_staging_snapshot);
+    RUN_TEST(test_recovery_external_interrupted_after_snapshot_recovers_new_gen);
+    RUN_TEST(test_recovery_external_interrupted_before_consolidation_manifest);
+    RUN_TEST(test_recovery_external_interrupted_during_consolidation_manifest);
 }
