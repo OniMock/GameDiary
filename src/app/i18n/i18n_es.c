@@ -142,11 +142,19 @@ const char* g_lang_es_entries[MSG_COUNT] = {
 
     [MSG_SETTINGS_THEME]           = "Tema",
 
-    [MSG_HELP_DESC_BACKUP]         = "Exporta o importa tus datos como respaldo en formato JSON.",
+    [MSG_HELP_DESC_BACKUP]         = "Administra las copias de seguridad de tus partidas e historial en formato JSON.\nExportar / Importar: guarda o restaura tus datos localmente en la Memory Stick.\nExportar a la Web: se conecta a la Wi-Fi y sube tus datos temporalmente (72h) a la nube, mostrando un código QR y código para transferir tus estadísticas y biblioteca directamente a GameDiary Web desde el móvil o PC sin cables.",
     [MSG_SETTINGS_BACKUP]          = "Respaldo",
 
     [MSG_BACKUP_EXPORT]            = "Exportar",
     [MSG_BACKUP_IMPORT]            = "Importar",
+    [MSG_BACKUP_EXPORT_WEB]        = "Exportar a la Web",
+    [MSG_BACKUP_WEB_UPLOADING]     = "Enviando copia a la web...",
+    [MSG_BACKUP_WEB_QR_TITLE]      = "Transferencia Web",
+    [MSG_BACKUP_WEB_QR_HINT]       = "Escanea el QR con tu movil",
+    [MSG_BACKUP_WEB_EXPIRES]       = "Valido por 72 horas",
+    [MSG_BACKUP_WEB_CODE]          = "Codigo: %s",
+    [MSG_BACKUP_WEB_CONN_ERROR]     = "Fallo de conexion. Revisa el Wi-Fi.",
+    [MSG_BACKUP_WEB_QR_ERROR]       = "Error al generar QR.\nUse codigo a la derecha.",
     [MSG_BACKUP_EXPORT_OK]         = "¡Datos exportados correctamente!",
     [MSG_BACKUP_IMPORT_WARN]       = "La importación reemplazará todos los datos\nactuales. ¿Deseas continuar?",
     [MSG_BACKUP_IMPORT_OK]         = "¡Datos importados correctamente!",

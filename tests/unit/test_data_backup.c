@@ -126,9 +126,33 @@ static void test_backup_import_errors(void) {
     ASSERT_EQ(data_backup_import(), -5);
 }
 
+static void test_backup_create_json_string(void) {
+    setup_database();
+    data_load_all();
+
+    char *json = data_backup_create_json_string();
+    ASSERT_NOT_NULL(json);
+
+    cJSON *root = cJSON_Parse(json);
+    ASSERT_NOT_NULL(root);
+
+    cJSON *games = cJSON_GetObjectItem(root, "games");
+    ASSERT_TRUE(cJSON_IsArray(games));
+    ASSERT_EQ(cJSON_GetArraySize(games), 1);
+
+    cJSON *sessions = cJSON_GetObjectItem(root, "sessions");
+    ASSERT_TRUE(cJSON_IsArray(sessions));
+    ASSERT_EQ(cJSON_GetArraySize(sessions), 1);
+
+    cJSON_Delete(root);
+    free(json);
+    data_free();
+}
+
 void run_test_data_backup(void) {
     TEST_SUITE_BEGIN("Data Backup (Export/Import) Module");
     TEST_RUN(test_backup_export_import_roundtrip);
     TEST_RUN(test_backup_import_errors);
+    TEST_RUN(test_backup_create_json_string);
     TEST_SUITE_END();
 }

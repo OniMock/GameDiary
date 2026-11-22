@@ -17,6 +17,12 @@
  */
 
 /**
+ * @brief Serializes current in-memory database to a newly allocated JSON string.
+ * @return Dynamically allocated JSON string (caller must free with free()), or NULL on error.
+ */
+char* data_backup_create_json_string(void);
+
+/**
  * @brief Exports current in-memory database to ms0:/PSP/COMMON/GameDiary/backup.json
  * @return 0 on success, negative on error.
  */

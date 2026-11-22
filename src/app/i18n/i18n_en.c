@@ -117,7 +117,7 @@ const char* g_lang_en_entries[MSG_COUNT] = {
     [MSG_HELP_DESC_LANG_SELECT]    = "Choose the interface language. Changes are applied instantly.",
     [MSG_HELP_DESC_ABOUT]          = "Information about the application, version, and development credits.",
     [MSG_HELP_DESC_SUPPORT]        = "Support the developer via QR Code or crypto wallet.",
-    [MSG_HELP_DESC_BACKUP]         = "Export or import your data for backup in JSON format.",
+    [MSG_HELP_DESC_BACKUP]         = "Manage backups of your game sessions and history in JSON format.\nExport / Import: saves or restores your data locally on the Memory Stick.\nExport to Web: connects to Wi-Fi and temporarily uploads your data (72h) to the cloud, displaying a QR Code and code to transfer your stats and library directly to GameDiary Web via phone or PC without a USB cable.",
     [MSG_HELP_CLOSE_HINT]          = "[ X / O ]: Close",
 
     [MSG_ABOUT_TITLE]              = "About %s",
@@ -144,6 +144,14 @@ const char* g_lang_en_entries[MSG_COUNT] = {
 
     [MSG_BACKUP_EXPORT]            = "Export",
     [MSG_BACKUP_IMPORT]            = "Import",
+    [MSG_BACKUP_EXPORT_WEB]        = "Export to Web",
+    [MSG_BACKUP_WEB_UPLOADING]     = "Uploading backup to web...",
+    [MSG_BACKUP_WEB_QR_TITLE]      = "Web Transfer",
+    [MSG_BACKUP_WEB_QR_HINT]       = "Scan QR with phone or PC",
+    [MSG_BACKUP_WEB_EXPIRES]       = "Valid for 72 hours",
+    [MSG_BACKUP_WEB_CODE]          = "Code: %s",
+    [MSG_BACKUP_WEB_CONN_ERROR]    = "Connection failed. Check Wi-Fi.",
+    [MSG_BACKUP_WEB_QR_ERROR]      = "QR generation failed.\nUse code on right.",
     [MSG_BACKUP_EXPORT_OK]         = "Data exported successfully!",
     [MSG_BACKUP_IMPORT_WARN]       = "Importing will overwrite all current data.\nDo you want to continue?",
     [MSG_BACKUP_IMPORT_OK]         = "Data imported successfully!",

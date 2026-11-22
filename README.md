@@ -248,6 +248,31 @@ Simply navigate to your PSP's **Game** menu on the XMB and launch **GameDiary** 
 
 1. **Playing a game**: Boot up a UMD or ISO. The plugin silently detects the game ID, extracts the icon if missing, and begins tracking your playtime.
 2. **Reviewing stats**: Run the GameDiary Application from the XMB. Scroll through the carousel to find your game, hit **X** (or **O**) to view your weekly and all-time playtime statistics.
+3. **Exporting to the Web**: Use **Backup > Export to Web (QR Code)** to generate a QR Code on your PSP screen and instantly import your library into the web dashboard.
+
+### Cloud Backup & QR Code Transfer
+
+You can export your game tracking history directly to the [GameDiary Web App](https://gamediary.onimock.com) without connecting your PSP to a PC via USB:
+
+1. Open **GameDiary** on your PSP and press **SELECT** to open Settings.
+2. Navigate to **Backup > Export to Web (QR Code)**.
+3. The app connects to your configured Wi-Fi network and uploads your `backup.json` to the temporary transfer service.
+4. A QR Code and an 8-character code will appear on screen. Scan the QR code with your phone or visit `https://gamediary.onimock.com?import=YOUR_CODE`.
+5. The web app presents an incoming summary of your games and sessions and lets you choose between **Merge** and **Replace**.
+
+#### 📶 PSP Wi-Fi & Network Troubleshooting
+
+The PlayStation Portable wireless hardware (introduced in 2004) has specific networking constraints:
+
+- **2.4 GHz Band Only (802.11b)**: The PSP only supports 2.4 GHz Wi-Fi using the legacy 802.11b standard (max 11 Mbps). It cannot detect or connect to 5 GHz networks.
+- **Supported Security Modes**: The PSP natively supports **Open (Unsecured)**, **WEP**, and **WPA-PSK (TKIP)**. It does **not** support modern **WPA3** or **WPA2-Enterprise**.
+- **WPA2-AES Incompatibility**: Modern routers configured exclusively for WPA2-AES (CCMP) or WPA3 will prevent the PSP from associating or completing the DHCP handshake.
+- **Recommended Solutions**:
+  - **Smartphone Mobile Hotspot**: The easiest and most convenient option is to enable a temporary 2.4 GHz mobile hotspot on your smartphone with WPA/WPA2-Personal security (or a temporary open network), perform the backup transfer, and then disable the hotspot.
+  - **Router Guest Network**: If configuring your home router, create an isolated 2.4 GHz guest network with 802.11b/g compatibility and WPA/WPA2 mixed mode.
+
+> [!WARNING]
+> Never permanently lower the security of your primary home router to WEP or disable encryption for your main network. Using deprecated protocols like WEP or unsecured open Wi-Fi exposes your local network to security risks. Always use an isolated guest network or a temporary mobile hotspot for PSP transfers.
 
 ---
 

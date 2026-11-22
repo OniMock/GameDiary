@@ -46,6 +46,7 @@ SRCS = \
 	tests/unit/test_icon_capture.c \
 	tests/unit/test_psp_hardware.c \
 	tests/unit/test_debug.c \
+	tests/unit/test_qr_code.c \
 	tests/integration/test_integration_tracker_pipeline.c \
 	tests/integration/test_integration_storage_recovery.c \
 	tests/integration/test_integration_data_lifecycle.c \
@@ -82,7 +83,8 @@ SRCS = \
 	src/app/i18n/i18n_de.c \
 	src/app/i18n/i18n_it.c \
 	src/app/i18n/i18n_fr.c \
-	lib/cJSON/cJSON.c
+	lib/cJSON/cJSON.c \
+	lib/qrcodegen/qrcodegen.c
 
 OBJS = $(patsubst %.c, $(BUILD_DIR)/%.o, $(SRCS))
 

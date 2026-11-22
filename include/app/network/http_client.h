@@ -31,6 +31,11 @@
 #define VERSION_ENDPOINT_FALLBACK ""
 #endif
 
+// Backup upload endpoint on the VPS (HTTP standard port 80 via Nginx proxy to node :3050)
+#ifndef BACKUP_UPLOAD_URL
+#define BACKUP_UPLOAD_URL "http://api.gamediary.onimock.com/api/backup/upload"
+#endif
+
 // Set true to cancel any ongoing reading/establishing connection
 extern volatile int g_http_cancel;
 
@@ -42,5 +47,17 @@ extern volatile int g_http_cancel;
  * @return 0 on success, negative value on error.
  */
 int http_client_fetch_version(char* out_buf, size_t buf_size);
+
+/**
+ * @brief Uploads backup JSON payload to the VPS storage server.
+ *
+ * @param json_data Null-terminated JSON string containing backup data.
+ * @param out_id Output buffer to receive the generated short backup ID.
+ * @param id_buf_size Size of out_id buffer.
+ * @param out_url Output buffer to receive the public import URL.
+ * @param url_buf_size Size of out_url buffer.
+ * @return 0 on success, negative value on error.
+ */
+int http_client_upload_backup(const char* json_data, char* out_id, size_t id_buf_size, char* out_url, size_t url_buf_size);
 
 #endif // GAMEDIARY_HTTP_CLIENT_H

@@ -145,11 +145,19 @@ const char* g_lang_jp_entries[MSG_COUNT] = {
 
     [MSG_SETTINGS_THEME]           = "テーマ",
 
-    [MSG_HELP_DESC_BACKUP]         = "JSON形式でデータをバックアップとしてエクスポートまたはインポートします。",
+    [MSG_HELP_DESC_BACKUP]         = "ゲームセッションと履歴のバックアップをJSON形式で管理します。\nエクスポート / インポート：メモリースティックにローカルでデータを保存または復元します。\nWebへエクスポート：Wi-Fiに接続してクラウドに一時的（72時間）にデータをアップロードし、QRコードとコードを表示します。USBケーブルを使わずに、スマホやPCから直接GameDiary Webに統計やライブラリを転送できます。",
     [MSG_SETTINGS_BACKUP]          = "バックアップ",
 
     [MSG_BACKUP_EXPORT]            = "エクスポート",
     [MSG_BACKUP_IMPORT]            = "インポート",
+    [MSG_BACKUP_EXPORT_WEB]         = "Webへエクスポート",
+    [MSG_BACKUP_WEB_UPLOADING]      = "バックアップをアップロード中...",
+    [MSG_BACKUP_WEB_QR_TITLE]       = "Web転送",
+    [MSG_BACKUP_WEB_QR_HINT]        = "スマホまたはPCでQRをスキャン",
+    [MSG_BACKUP_WEB_EXPIRES]        = "72時間有効",
+    [MSG_BACKUP_WEB_CODE]           = "コード: %s",
+    [MSG_BACKUP_WEB_CONN_ERROR]     = "接続に失敗しました。Wi-Fiを確認してください。",
+    [MSG_BACKUP_WEB_QR_ERROR]       = "QR生成エラー。\n右側のコードをご利用ください。",
     [MSG_BACKUP_EXPORT_OK]         = "データのエクスポートに成功しました！",
     [MSG_BACKUP_IMPORT_WARN]       = "インポートすると現在のすべてのデータが\n上書きされます。続行しますか？",
     [MSG_BACKUP_IMPORT_OK]         = "データのインポートに成功しました！",

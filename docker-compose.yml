@@ -14,3 +14,4 @@ services:
 
     environment:
       VERSION_URL: http://psp.gamediary.onimock.com/version.json
+      BACKUP_URL: http://api.gamediary.onimock.com/api/backup/upload

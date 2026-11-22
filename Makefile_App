@@ -14,7 +14,7 @@ endif
 # -----------------------------------------------------------------------
 APP_SRCS := $(shell find src/app -name "*.c" -o -name "*.cpp")
 COMMON_SRCS := $(shell find src/common -name "*.c" -o -name "*.cpp")
-LIB_SRCS := lib/cJSON/cJSON.c
+LIB_SRCS := lib/cJSON/cJSON.c lib/qrcodegen/qrcodegen.c
 
 SRCS := $(APP_SRCS) $(COMMON_SRCS) $(LIB_SRCS)
 
@@ -58,6 +58,10 @@ endif
 
 ifneq ($(VERSION_FALLBACK_URL),)
 CFLAGS += -DVERSION_ENDPOINT_FALLBACK="\"$(VERSION_FALLBACK_URL)\""
+endif
+
+ifneq ($(BACKUP_URL),)
+CFLAGS += -DBACKUP_UPLOAD_URL="\"$(BACKUP_URL)\""
 endif
 
 ifeq ($(DEBUG), 1)

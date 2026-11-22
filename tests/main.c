@@ -36,6 +36,7 @@ void run_detector_tests(void);
 void run_icon_capture_tests(void);
 void run_test_psp_hardware(void);
 void run_test_debug(void);
+void run_test_qr_code(void);
 
 /* Integration Test Suite Prototypes */
 void run_test_integration_tracker_pipeline(void);
@@ -81,6 +82,7 @@ int main(int argc, char **argv) {
     run_icon_capture_tests();
     run_test_psp_hardware();
     run_test_debug();
+    run_test_qr_code();
 
     /* Integration Tests */
     run_test_integration_tracker_pipeline();

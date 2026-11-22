@@ -33,9 +33,9 @@ static u32 calculate_generic_checksum(const void *data, size_t len, size_t skip_
     return hash;
 }
 
-int data_backup_export(void) {
+char* data_backup_create_json_string(void) {
     cJSON *root = cJSON_CreateObject();
-    if (!root) return -1;
+    if (!root) return NULL;
 
     // Games
     cJSON *games_arr = cJSON_AddArrayToObject(root, "games");
@@ -75,7 +75,11 @@ int data_backup_export(void) {
 
     char *json_str = cJSON_Print(root);
     cJSON_Delete(root);
+    return json_str;
+}
 
+int data_backup_export(void) {
+    char *json_str = data_backup_create_json_string();
     if (!json_str) return -2;
 
     char backup_path[256];
