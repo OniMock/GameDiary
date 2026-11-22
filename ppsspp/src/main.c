@@ -102,15 +102,7 @@ static int tracker_thread_entry(SceSize args, void *argp) {
              cfg->capture_psp_app, cfg->capture_unknown, cfg->hotkey_enabled);
     tracker_log(cfg_msg);
 
-    tracker_log("[GameDiaryPPSSPP] Running boot recovery...\n");
-    RecoveryResult boot_rec;
-    int rec_ret = recovery_manager_check_and_recover("ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals", &boot_rec);
-    char boot_msg[256];
-    snprintf(boot_msg, sizeof(boot_msg), "[GameDiaryPPSSPP] Boot recovery finished: ret=%d status=%d gen=%u games=%u sessions=%u details='%s'\n",
-             rec_ret, boot_rec.status, (unsigned int)boot_rec.generation_id, (unsigned int)boot_rec.games_count, (unsigned int)boot_rec.sessions_count, boot_rec.details);
-    tracker_log(boot_msg);
-
-    // Poll for game detection (up to 3 seconds)
+    // Poll for game detection (up to 3 seconds) BEFORE boot recovery
     DetectedGameInfo info;
     int detected = 0;
     int ambiguous_reported = 0;
@@ -136,6 +128,33 @@ static int tracker_thread_entry(SceSize args, void *argp) {
         sceKernelDelayThread(100000); // 100ms
     }
 
+    // Check self-exclusion: Don't track GameDiary itself and NEVER run boot recovery inside GameDiary
+    int is_self = 0;
+    char active_mod[32];
+    memset(active_mod, 0, sizeof(active_mod));
+    if (game_detector_get_active_module(active_mod, sizeof(active_mod), NULL, NULL) == GDIARY_OK) {
+        if (strcmp(active_mod, "GameDiaryApp") == 0 || strcmp(active_mod, "GameDiary") == 0) {
+            is_self = 1;
+        }
+    }
+    if (!is_self && detected) {
+        if (strcmp(info.game_id, GDIARY_SELF_ID) == 0 ||
+            (info.is_homebrew && strstr(info.found_pbp_path, "GAMEDIARY") != NULL)) {
+            is_self = 1;
+        }
+    }
+
+    if (is_self) {
+        tracker_log("[GameDiaryPPSSPP] Self-exclusion triggered. Skipping tracker and boot recovery.\n");
+        ppsspp_send_debug_output("[GameDiaryPPSSPP] Self-detected GameDiary, skipping tracker and recovery.\n", 69);
+        while (g_running) {
+            if (tracker_wait_tick_or_stop(1000000)) {
+                break;
+            }
+        }
+        return 0;
+    }
+
     if (!detected) {
         tracker_log("[GameDiaryPPSSPP] No game or homebrew detected. Tracker idle.\n");
         ppsspp_send_debug_output("[GameDiaryPPSSPP] No game or homebrew detected. Tracker idle.\n", 61);
@@ -147,17 +166,14 @@ static int tracker_thread_entry(SceSize args, void *argp) {
         return 0;
     }
 
-    // Self-exclusion: Don't track GameDiary itself to avoid database pollution
-    if (strcmp(info.game_id, GDIARY_SELF_ID) == 0 || strstr(info.game_id, "GAMEDIARY")) {
-        tracker_log("[GameDiaryPPSSPP] Self-exclusion triggered. Skipping tracker.\n");
-        ppsspp_send_debug_output("[GameDiaryPPSSPP] Self-detected GameDiary, skipping tracker.\n", 60);
-        while (g_running) {
-            if (tracker_wait_tick_or_stop(1000000)) {
-                break;
-            }
-        }
-        return 0;
-    }
+    // Boot recovery runs ONLY for actual games/homebrews being tracked, never for GameDiary itself
+    tracker_log("[GameDiaryPPSSPP] Running boot recovery...\n");
+    RecoveryResult boot_rec;
+    int rec_ret = recovery_manager_check_and_recover("ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals", &boot_rec);
+    char boot_msg[256];
+    snprintf(boot_msg, sizeof(boot_msg), "[GameDiaryPPSSPP] Boot recovery finished: ret=%d status=%d gen=%u games=%u sessions=%u details='%s'\n",
+             rec_ret, boot_rec.status, (unsigned int)boot_rec.generation_id, (unsigned int)boot_rec.games_count, (unsigned int)boot_rec.sessions_count, boot_rec.details);
+    tracker_log(boot_msg);
 
     // Category filter: check if tracking this category is enabled in plugin.dat
     if (!plugin_config_should_capture(&info)) {

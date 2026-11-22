@@ -105,6 +105,27 @@ static int copy_rec_file(const char *src, const char *dst) {
     return GDIARY_OK;
 }
 
+static void safe_remove(const char *path) {
+    if (path && path[0] != '\0') {
+        sceIoRemove(path);
+    }
+}
+
+static void safe_remove_staging_files(const char *db, const char *intent_path,
+                                      const char *restore_intent_path,
+                                      const char *games_restoring,
+                                      const char *sessions_restoring) {
+    char games_tmp[256], sessions_tmp[256];
+    snprintf(games_tmp, sizeof(games_tmp), "%s/games.tmp", db);
+    snprintf(sessions_tmp, sizeof(sessions_tmp), "%s/sessions.tmp", db);
+    safe_remove(games_tmp);
+    safe_remove(sessions_tmp);
+    safe_remove(intent_path);
+    safe_remove(restore_intent_path);
+    safe_remove(games_restoring);
+    safe_remove(sessions_restoring);
+}
+
 static void write_manifest(const char *manifest_path, u32 gen_id, const char *games_path, const char *sessions_path) {
     u32 g_size = 0, s_size = 0;
     u32 g_crc = calc_file_crc(games_path, &g_size);
@@ -131,6 +152,355 @@ static void write_manifest(const char *manifest_path, u32 gen_id, const char *ga
         sceIoClose(mfd);
         sceIoSync("ms0:", 0);
     }
+}
+
+static void write_backup_manifest(const char *backup_manifest_path, u32 gen_id,
+                                  const char *games_bak, const char *sessions_bak) {
+    u32 g_size = 0, s_size = 0;
+    u32 g_crc = calc_file_crc(games_bak, &g_size);
+    u32 s_crc = calc_file_crc(sessions_bak, &s_size);
+
+    BackupManifest bman;
+    memset(&bman, 0, sizeof(bman));
+    bman.magic = BACKUP_MANIFEST_MAGIC;
+    bman.format_version = 1;
+    bman.manifest_size = BACKUP_MANIFEST_SIZE;
+    bman.generation_id = gen_id;
+    bman.games_bak_crc = g_crc;
+    bman.sessions_bak_crc = s_crc;
+    bman.games_size = g_size;
+    bman.sessions_size = s_size;
+    bman.creation_timestamp = (u64)time(NULL);
+
+    u8 raw[64];
+    backup_manifest_pack(&bman, raw);
+
+    SceUID bmfd = sceIoOpen(backup_manifest_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (bmfd >= 0) {
+        sceIoWrite(bmfd, raw, 64);
+        sceIoClose(bmfd);
+        sceIoSync("ms0:", 0);
+    }
+}
+
+static int validate_external_database(const char *games_path, const char *sessions_path,
+                                      RecGameHeader *out_header, u32 *out_sess_crc,
+                                      char *incoherence_reason, size_t reason_size) {
+    if (!games_path || !sessions_path || !out_header || !out_sess_crc) return GDIARY_ERR_INVALID_ARG;
+    memset(out_header, 0, sizeof(RecGameHeader));
+    *out_sess_crc = 0;
+
+    SceUID gfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
+    if (gfd < 0) {
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "cannot open games.dat");
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    SceOff gsz = sceIoLseek(gfd, 0, PSP_SEEK_END);
+    if (gsz < (SceOff)sizeof(RecGameHeader)) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "games.dat smaller than header (sz=%lld)", (long long)gsz);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    sceIoLseek(gfd, 0, PSP_SEEK_SET);
+    RecGameHeader prim_hdr;
+    if (sceIoRead(gfd, &prim_hdr, sizeof(RecGameHeader)) != sizeof(RecGameHeader)) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "failed to read primary header");
+        return GDIARY_ERR_IO;
+    }
+
+    /* 1. Header Validation: Magic, Version strictly 3, Ready Flag, Checksum */
+    if (prim_hdr.magic != 0x444D4147) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "bad primary magic 0x%08X", (unsigned int)prim_hdr.magic);
+        return GDIARY_ERR_CORRUPT;
+    }
+    if (prim_hdr.version != 3) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "unsupported version %u (only version 3 supported)", (unsigned int)prim_hdr.version);
+        return GDIARY_ERR_CORRUPT;
+    }
+    if (prim_hdr.ready_flag != 0x444D4147) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "incomplete write: ready_flag=0x%08X", (unsigned int)prim_hdr.ready_flag);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    u32 expected_chk = calculate_generic_checksum(&prim_hdr, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
+    if (prim_hdr.checksum != expected_chk) {
+        sceIoClose(gfd);
+        if (incoherence_reason) snprintf(incoherence_reason, reason_size, "checksum mismatch (0x%08X vs expected 0x%08X)", (unsigned int)prim_hdr.checksum, (unsigned int)expected_chk);
+        return GDIARY_ERR_CORRUPT;
+    }
+
+    /* 2. File size and trailing backup header validation */
+    if (prim_hdr.num_entries == 0) {
+        if (gsz != (SceOff)sizeof(RecGameHeader) && gsz != (SceOff)(sizeof(RecGameHeader) * 2)) {
+            sceIoClose(gfd);
+            if (incoherence_reason) snprintf(incoherence_reason, reason_size, "empty games.dat unexpected size %lld", (long long)gsz);
+            return GDIARY_ERR_CORRUPT;
+        }
+    } else {
+        SceOff expected_sz = (SceOff)(sizeof(RecGameHeader) + (SceOff)prim_hdr.num_entries * sizeof(RecGameEntry) + sizeof(RecGameHeader));
+        if (gsz != expected_sz) {
+            sceIoClose(gfd);
+            if (incoherence_reason) snprintf(incoherence_reason, reason_size, "games.dat size %lld != expected %lld for %u entries", (long long)gsz, (long long)expected_sz, (unsigned int)prim_hdr.num_entries);
+            return GDIARY_ERR_CORRUPT;
+        }
+
+        /* Read trailing backup header */
+        sceIoLseek(gfd, gsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
+        RecGameHeader trail_hdr;
+        if (sceIoRead(gfd, &trail_hdr, sizeof(RecGameHeader)) != sizeof(RecGameHeader)) {
+            sceIoClose(gfd);
+            if (incoherence_reason) snprintf(incoherence_reason, reason_size, "failed to read trailing backup header");
+            return GDIARY_ERR_IO;
+        }
+
+        if (trail_hdr.magic != prim_hdr.magic ||
+            trail_hdr.version != prim_hdr.version ||
+            trail_hdr.num_entries != prim_hdr.num_entries ||
+            trail_hdr.ready_flag != prim_hdr.ready_flag ||
+            trail_hdr.checksum != prim_hdr.checksum) {
+            sceIoClose(gfd);
+            if (incoherence_reason) snprintf(incoherence_reason, reason_size, "trailing header mismatch with primary");
+            return GDIARY_ERR_CORRUPT;
+        }
+    }
+
+    /* 3. Read and validate entries in games.dat */
+    u32 *valid_uids = NULL;
+    if (prim_hdr.num_entries > 0) {
+        valid_uids = (u32 *)malloc(prim_hdr.num_entries * sizeof(u32));
+        if (!valid_uids) {
+            sceIoClose(gfd);
+            if (incoherence_reason) snprintf(incoherence_reason, reason_size, "out of memory allocating UID validation table");
+            return GDIARY_ERR_NOMEM;
+        }
+
+        sceIoLseek(gfd, sizeof(RecGameHeader), PSP_SEEK_SET);
+        for (u32 i = 0; i < prim_hdr.num_entries; i++) {
+            RecGameEntry ge;
+            if (sceIoRead(gfd, &ge, sizeof(RecGameEntry)) != sizeof(RecGameEntry)) {
+                free(valid_uids);
+                sceIoClose(gfd);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "failed reading entry %u", (unsigned int)i);
+                return GDIARY_ERR_IO;
+            }
+
+            if (ge.uid == 0 || ge.uid >= prim_hdr.next_uid) {
+                free(valid_uids);
+                sceIoClose(gfd);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "entry %u invalid uid=%u (next_uid=%u)", (unsigned int)i, (unsigned int)ge.uid, (unsigned int)prim_hdr.next_uid);
+                return GDIARY_ERR_CORRUPT;
+            }
+
+            /* Duplicate UID check */
+            for (u32 j = 0; j < i; j++) {
+                if (valid_uids[j] == ge.uid) {
+                    free(valid_uids);
+                    sceIoClose(gfd);
+                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "duplicate game uid=%u at index %u", (unsigned int)ge.uid, (unsigned int)i);
+                    return GDIARY_ERR_CORRUPT;
+                }
+            }
+            valid_uids[i] = ge.uid;
+
+            if (ge.game_id[0] == '\0') {
+                free(valid_uids);
+                sceIoClose(gfd);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "entry %u empty game_id", (unsigned int)i);
+                return GDIARY_ERR_CORRUPT;
+            }
+        }
+    }
+    sceIoClose(gfd);
+
+    /* 4. Validate sessions.dat & referential integrity */
+    u32 sess_crc = 0;
+    SceUID sfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
+    if (sfd >= 0) {
+        SceOff ssz = sceIoLseek(sfd, 0, PSP_SEEK_END);
+        if (ssz > 0) {
+            if ((ssz % sizeof(RecSessionEntry)) != 0) {
+                if (valid_uids) free(valid_uids);
+                sceIoClose(sfd);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "sessions.dat size %lld not multiple of %zu", (long long)ssz, sizeof(RecSessionEntry));
+                return GDIARY_ERR_CORRUPT;
+            }
+
+            u8 *sbuf = (u8 *)malloc((size_t)ssz);
+            if (!sbuf) {
+                if (valid_uids) free(valid_uids);
+                sceIoClose(sfd);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "out of memory allocating session buffer");
+                return GDIARY_ERR_NOMEM;
+            }
+
+            sceIoLseek(sfd, 0, PSP_SEEK_SET);
+            int srd = sceIoRead(sfd, sbuf, (SceSize)ssz);
+            sceIoClose(sfd);
+            if (srd != (int)ssz) {
+                free(sbuf);
+                if (valid_uids) free(valid_uids);
+                if (incoherence_reason) snprintf(incoherence_reason, reason_size, "failed reading sessions.dat");
+                return GDIARY_ERR_IO;
+            }
+
+            sess_crc = crc32_le(0, sbuf, (size_t)ssz);
+            u32 sess_count = (u32)(ssz / sizeof(RecSessionEntry));
+
+            /* Check referential integrity: every session's game_uid must exist in valid_uids */
+            for (u32 s = 0; s < sess_count; s++) {
+                const RecSessionEntry *se = (const RecSessionEntry *)(sbuf + s * sizeof(RecSessionEntry));
+                int found = 0;
+                for (u32 g = 0; g < prim_hdr.num_entries; g++) {
+                    if (valid_uids && valid_uids[g] == se->game_uid) {
+                        found = 1;
+                        break;
+                    }
+                }
+                if (!found) {
+                    free(sbuf);
+                    if (valid_uids) free(valid_uids);
+                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "orphan session %u references non-existent game_uid %u", (unsigned int)s, (unsigned int)se->game_uid);
+                    return GDIARY_ERR_CORRUPT;
+                }
+                if (se->duration >= 1000000000U) {
+                    free(sbuf);
+                    if (valid_uids) free(valid_uids);
+                    if (incoherence_reason) snprintf(incoherence_reason, reason_size, "session %u duration sanity failed (%u)", (unsigned int)s, (unsigned int)se->duration);
+                    return GDIARY_ERR_CORRUPT;
+                }
+            }
+            free(sbuf);
+        } else {
+            sceIoClose(sfd);
+        }
+    }
+
+    if (valid_uids) free(valid_uids);
+    *out_header = prim_hdr;
+    *out_sess_crc = sess_crc;
+    return GDIARY_OK;
+}
+
+static int adopt_external_database_transactional(const char *db,
+                                                 const char *games_path,
+                                                 const char *sessions_path,
+                                                 const char *manifest_path,
+                                                 const char *backup_manifest_path,
+                                                 RecGameHeader *header,
+                                                 u32 sess_crc,
+                                                 u32 *out_promoted_gen) {
+    if (!db || !games_path || !sessions_path || !manifest_path || !backup_manifest_path || !header || !out_promoted_gen) {
+        return GDIARY_ERR_INVALID_ARG;
+    }
+
+    /* 1. Determine target generation: strictly monotonic advancement */
+    u32 current_highest_gen = 0;
+    SceUID mfd = sceIoOpen(manifest_path, PSP_O_RDONLY, 0777);
+    if (mfd >= 0) {
+        u8 mraw[64];
+        if (sceIoRead(mfd, mraw, 64) == 64) {
+            ConsolidationManifest cman;
+            if (consolidation_manifest_unpack(mraw, &cman) == GDIARY_OK) {
+                if (cman.generation_id > current_highest_gen) current_highest_gen = cman.generation_id;
+            }
+        }
+        sceIoClose(mfd);
+    }
+    SceUID bmfd = sceIoOpen(backup_manifest_path, PSP_O_RDONLY, 0777);
+    if (bmfd >= 0) {
+        u8 bmraw[64];
+        if (sceIoRead(bmfd, bmraw, 64) == 64) {
+            BackupManifest bman;
+            if (backup_manifest_unpack(bmraw, &bman) == GDIARY_OK) {
+                if (bman.generation_id > current_highest_gen) current_highest_gen = bman.generation_id;
+            }
+        }
+        sceIoClose(bmfd);
+    }
+    u32 new_gen = current_highest_gen + 1;
+    if (new_gen == 0) new_gen = 1;
+
+    /* 2. Create staged snapshots in temporary files first */
+    char gbak_tmp[256], sbak_tmp[256];
+    char gbak_final[256], sbak_final[256];
+    snprintf(gbak_tmp, sizeof(gbak_tmp), "%s/games.gen_%u.bak.tmp", db, (unsigned int)new_gen);
+    snprintf(sbak_tmp, sizeof(sbak_tmp), "%s/sessions.gen_%u.bak.tmp", db, (unsigned int)new_gen);
+    snprintf(gbak_final, sizeof(gbak_final), "%s/games.gen_%u.bak", db, (unsigned int)new_gen);
+    snprintf(sbak_final, sizeof(sbak_final), "%s/sessions.gen_%u.bak", db, (unsigned int)new_gen);
+
+    safe_remove(gbak_tmp);
+    safe_remove(sbak_tmp);
+
+    if (copy_rec_file(games_path, gbak_tmp) != GDIARY_OK) {
+        safe_remove(gbak_tmp);
+        return GDIARY_ERR_IO;
+    }
+    if (copy_rec_file(sessions_path, sbak_tmp) != GDIARY_OK) {
+        safe_remove(gbak_tmp);
+        safe_remove(sbak_tmp);
+        return GDIARY_ERR_IO;
+    }
+    sceIoSync("ms0:", 0);
+
+    /* 3. Verify staged snapshots */
+    u32 gbak_sz = 0, sbak_sz = 0;
+    u32 gbak_crc = calc_file_crc(gbak_tmp, &gbak_sz);
+    u32 sbak_crc = calc_file_crc(sbak_tmp, &sbak_sz);
+
+    u32 orig_gsz = 0, orig_ssz = 0;
+    u32 orig_gcrc = calc_file_crc(games_path, &orig_gsz);
+    u32 orig_scrc = calc_file_crc(sessions_path, &orig_ssz);
+
+    if (gbak_sz != orig_gsz || gbak_crc != orig_gcrc ||
+        sbak_sz != orig_ssz || sbak_crc != orig_scrc) {
+        safe_remove(gbak_tmp);
+        safe_remove(sbak_tmp);
+        return GDIARY_ERR_IO;
+    }
+
+    /* 4. Promote temporary snapshots to permanent generation backups */
+    safe_remove(gbak_final);
+    safe_remove(sbak_final);
+    if (sceIoRename(gbak_tmp, gbak_final) < 0 ||
+        sceIoRename(sbak_tmp, sbak_final) < 0) {
+        safe_remove(gbak_tmp);
+        safe_remove(sbak_tmp);
+        return GDIARY_ERR_IO;
+    }
+    sceIoSync("ms0:", 0);
+
+    /* 5. Update headers in games.dat to officially bind to new generation & paired sessions CRC */
+    header->generation_id = new_gen;
+    header->paired_sessions_crc = sess_crc;
+    header->checksum = calculate_generic_checksum(header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
+
+    SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
+    if (gwfd < 0) return GDIARY_ERR_IO;
+    sceIoLseek(gwfd, 0, PSP_SEEK_SET);
+    sceIoWrite(gwfd, header, sizeof(RecGameHeader));
+    SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
+    if (fsz > (SceOff)sizeof(RecGameHeader)) {
+        sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
+        sceIoWrite(gwfd, header, sizeof(RecGameHeader));
+    }
+    sceIoClose(gwfd);
+    sceIoSync("ms0:", 0);
+
+    /* 6. Write official backup.manifest for new generation */
+    write_backup_manifest(backup_manifest_path, new_gen, gbak_final, sbak_final);
+
+    /* 7. Write official consolidation.manifest for new generation */
+    write_manifest(manifest_path, new_gen, games_path, sessions_path);
+    sceIoSync("ms0:", 0);
+
+    *out_promoted_gen = new_gen;
+    return GDIARY_OK;
 }
 
 static int do_clean_init(const char *games_path, const char *sessions_path, const char *manifest_path) {
@@ -202,74 +572,104 @@ int recovery_manager_check_and_recover(const char *db_dir,
         if (rd != sizeof(RecGameHeader) || g_header.magic != 0x444D4147) {
             snprintf(incoherence_reason, sizeof(incoherence_reason), "games.dat header invalid rd=%d magic=0x%08X", rd, (unsigned int)g_header.magic);
         } else {
-            u32 sess_crc = 0;
-            int has_legit = 0;
-            int chk = journal_consolidator_check_psp_additions(sessions_path, g_header.paired_sessions_crc, &sess_crc, &has_legit);
+            /* Check if we already have an established generation matching backup.manifest */
+            BackupManifest bman_check;
+            memset(&bman_check, 0, sizeof(bman_check));
+            int has_bman = 0;
+            SceUID bmfd = sceIoOpen(backup_manifest_path, PSP_O_RDONLY, 0777);
+            if (bmfd >= 0) {
+                u8 bmraw[64];
+                if (sceIoRead(bmfd, bmraw, 64) == 64 && backup_manifest_unpack(bmraw, &bman_check) == GDIARY_OK) {
+                    has_bman = 1;
+                }
+                sceIoClose(bmfd);
+            }
 
-            if (chk != GDIARY_OK) {
-                snprintf(incoherence_reason, sizeof(incoherence_reason), "check_psp_additions failed chk=%d paired_crc=0x%08X", chk, (unsigned int)g_header.paired_sessions_crc);
-            } else if (sess_crc != g_header.paired_sessions_crc && !has_legit) {
-                snprintf(incoherence_reason, sizeof(incoherence_reason), "desync: sess_crc=0x%08X paired_crc=0x%08X has_legit=0", (unsigned int)sess_crc, (unsigned int)g_header.paired_sessions_crc);
-            } else {
-                db_consistent = 1;
-                if (has_legit && sess_crc != g_header.paired_sessions_crc) {
-                    /* Update paired_sessions_crc in games.dat header */
-                    g_header.paired_sessions_crc = sess_crc;
-                    g_header.checksum = calculate_generic_checksum(&g_header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
-                    SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
-                    if (gwfd >= 0) {
-                        sceIoLseek(gwfd, 0, PSP_SEEK_SET);
-                        sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
-                        SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
-                        if (fsz > (SceOff)sizeof(RecGameHeader)) {
-                            sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
+            /* Fast path: If database has generation_id >= 1 and matches existing backup.manifest: */
+            if (g_header.generation_id >= 1 && has_bman && bman_check.generation_id == g_header.generation_id) {
+                u32 sess_crc = 0;
+                int has_legit = 0;
+                int chk = journal_consolidator_check_psp_additions(sessions_path, g_header.paired_sessions_crc, &sess_crc, &has_legit);
+
+                if (chk != GDIARY_OK) {
+                    snprintf(incoherence_reason, sizeof(incoherence_reason), "check_psp_additions failed chk=%d paired_crc=0x%08X", chk, (unsigned int)g_header.paired_sessions_crc);
+                } else if (sess_crc != g_header.paired_sessions_crc && !has_legit) {
+                    snprintf(incoherence_reason, sizeof(incoherence_reason), "desync: sess_crc=0x%08X paired_crc=0x%08X has_legit=0", (unsigned int)sess_crc, (unsigned int)g_header.paired_sessions_crc);
+                } else {
+                    db_consistent = 1;
+                    if (has_legit && sess_crc != g_header.paired_sessions_crc) {
+                        /* Update paired_sessions_crc in games.dat header */
+                        g_header.paired_sessions_crc = sess_crc;
+                        g_header.checksum = calculate_generic_checksum(&g_header, sizeof(RecGameHeader), offsetof(RecGameHeader, checksum));
+                        SceUID gwfd = sceIoOpen(games_path, PSP_O_RDWR, 0777);
+                        if (gwfd >= 0) {
+                            sceIoLseek(gwfd, 0, PSP_SEEK_SET);
                             sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
+                            SceOff fsz = sceIoLseek(gwfd, 0, PSP_SEEK_END);
+                            if (fsz > (SceOff)sizeof(RecGameHeader)) {
+                                sceIoLseek(gwfd, fsz - (SceOff)sizeof(RecGameHeader), PSP_SEEK_SET);
+                                sceIoWrite(gwfd, &g_header, sizeof(RecGameHeader));
+                            }
+                            sceIoClose(gwfd);
+                            sceIoSync("ms0:", 0);
                         }
-                        sceIoClose(gwfd);
-                        sceIoSync("ms0:", 0);
+                    }
+
+                    /* Verify consolidation.manifest */
+                    int manifest_ok = 0;
+                    SceUID mfd = sceIoOpen(manifest_path, PSP_O_RDONLY, 0777);
+                    if (mfd >= 0) {
+                        u8 mraw[64];
+                        int mrd = sceIoRead(mfd, mraw, 64);
+                        sceIoClose(mfd);
+                        ConsolidationManifest cman;
+                        if (mrd == 64 && consolidation_manifest_unpack(mraw, &cman) == GDIARY_OK) {
+                            if (cman.generation_id == g_header.generation_id) {
+                                manifest_ok = 1;
+                            }
+                        }
+                    }
+
+                    if (!manifest_ok) {
+                        /* REC-09: Regenerate consolidation.manifest */
+                        write_manifest(manifest_path, g_header.generation_id, games_path, sessions_path);
+                    }
+
+                    /* Clean dangling staging files */
+                    safe_remove_staging_files(db, intent_path, restore_intent_path, games_restoring, sessions_restoring);
+
+                    out_result->status = RECOVERY_STABLE_GEN;
+                    out_result->generation_id = g_header.generation_id;
+                    out_result->games_count = g_header.num_entries;
+                    snprintf(out_result->details, sizeof(out_result->details), "Stable generation %u confirmed", (unsigned int)g_header.generation_id);
+                    return GDIARY_OK;
+                }
+            } else {
+                /* External update branch: g_header.generation_id == 0 (Homebrew import / addition) OR desynced.
+                 * Run conservative deep validation to check if this is a legitimate external update. */
+                RecGameHeader valid_header;
+                u32 sess_crc = 0;
+                int val_res = validate_external_database(games_path, sessions_path, &valid_header, &sess_crc,
+                                                         incoherence_reason, sizeof(incoherence_reason));
+                if (val_res == GDIARY_OK) {
+                    u32 promoted_gen = 0;
+                    int adopt_res = adopt_external_database_transactional(db, games_path, sessions_path,
+                                                                         manifest_path, backup_manifest_path,
+                                                                         &valid_header, sess_crc, &promoted_gen);
+                    if (adopt_res == GDIARY_OK) {
+                        safe_remove_staging_files(db, intent_path, restore_intent_path, games_restoring, sessions_restoring);
+
+                        out_result->status = RECOVERY_STABLE_GEN;
+                        out_result->generation_id = promoted_gen;
+                        out_result->games_count = valid_header.num_entries;
+                        snprintf(out_result->details, sizeof(out_result->details), "Adopted valid external database (Gen %u)", (unsigned int)promoted_gen);
+                        return GDIARY_OK;
+                    } else {
+                        snprintf(incoherence_reason, sizeof(incoherence_reason), "adopt_external_database_transactional failed ret=%d", adopt_res);
                     }
                 }
             }
         }
-    }
-
-    if (db_consistent) {
-        /* Verify consolidation.manifest */
-        int manifest_ok = 0;
-        SceUID mfd = sceIoOpen(manifest_path, PSP_O_RDONLY, 0777);
-        if (mfd >= 0) {
-            u8 mraw[64];
-            int mrd = sceIoRead(mfd, mraw, 64);
-            sceIoClose(mfd);
-            ConsolidationManifest cman;
-            if (mrd == 64 && consolidation_manifest_unpack(mraw, &cman) == GDIARY_OK) {
-                if (cman.generation_id == g_header.generation_id) {
-                    manifest_ok = 1;
-                }
-            }
-        }
-
-        if (!manifest_ok) {
-            /* REC-09: Regenerate consolidation.manifest */
-            write_manifest(manifest_path, g_header.generation_id, games_path, sessions_path);
-        }
-
-        /* Clean dangling staging files */
-        char games_tmp[256], sessions_tmp[256];
-        snprintf(games_tmp, sizeof(games_tmp), "%s/games.tmp", db);
-        snprintf(sessions_tmp, sizeof(sessions_tmp), "%s/sessions.tmp", db);
-        sceIoRemove(games_tmp);
-        sceIoRemove(sessions_tmp);
-        sceIoRemove(intent_path);
-        sceIoRemove(restore_intent_path);
-        sceIoRemove(games_restoring);
-        sceIoRemove(sessions_restoring);
-
-        out_result->status = RECOVERY_STABLE_GEN;
-        out_result->generation_id = g_header.generation_id;
-        out_result->games_count = g_header.num_entries;
-        snprintf(out_result->details, sizeof(out_result->details), "Stable generation %u confirmed", (unsigned int)g_header.generation_id);
-        return GDIARY_OK;
     }
 
     /* Database is inconsistent! Check restore.intent */
