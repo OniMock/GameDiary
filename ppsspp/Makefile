@@ -25,6 +25,10 @@ ASFLAGS = $(CFLAGS)
 BUILD_PRX = 1
 PRX_EXPORTS = exports.exp
 
+# Prevent build.mak from deleting EBOOT.PBP / PARAM.SFO on plugin clean
+PSP_EBOOT = _dummy_eboot
+PSP_EBOOT_SFO = _dummy_sfo
+
 USE_PSPSDK_LIBC = 1
 USE_PSPSDK_LIBS = 1
 

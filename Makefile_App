@@ -18,8 +18,20 @@ LIB_SRCS := lib/cJSON/cJSON.c lib/qrcodegen/qrcodegen.c
 
 SRCS := $(APP_SRCS) $(COMMON_SRCS) $(LIB_SRCS)
 
-# Build in a separate directory to avoid collisions with the plugin objects
+ifeq ($(PPSSPP), 1)
+TARGET = ppsspp/GameDiaryApp
+PSP_EBOOT = ppsspp/EBOOT.PBP
+PSP_EBOOT_SFO = ppsspp/PARAM.SFO
+OBJDIR = obj/app_ppsspp
+SRCS += src/compat/ppsspp/compat_select.c
+CFLAGS += -DGDIARY_PPSSPP_BUILD
+else
+TARGET = GameDiaryApp
+PSP_EBOOT = EBOOT.PBP
+PSP_EBOOT_SFO = PARAM.SFO
 OBJDIR = obj/app
+endif
+
 OBJS := $(addprefix $(OBJDIR)/, $(SRCS:.c=.o))
 OBJS := $(OBJS:.cpp=.o)
 
@@ -111,6 +123,9 @@ LIBS = \
 USE_PSPSDK_NETWVINET = 1
 USE_PSPSDK_LIBC = 1
 
+EXTRA_TARGETS += $(PSP_EBOOT)
+EXTRA_CLEAN += -r $(OBJDIR)
+
 # -----------------------------------------------------------------------
 # SDK
 # -----------------------------------------------------------------------
@@ -120,4 +135,4 @@ include $(PSPSDK)/lib/build.mak
 # -----------------------------------------------------------------------
 # Default build
 # -----------------------------------------------------------------------
-all: EBOOT.PBP
+all: $(PSP_EBOOT)

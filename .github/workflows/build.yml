@@ -155,16 +155,15 @@ jobs:
           path: release_debug/
 
       # -------------------------------------------------------
-      # 🛠️ Build PPSSPP Plugin
+      # 🛠️ Build PPSSPP Plugin & App
       # -------------------------------------------------------
-      - name: Build PPSSPP Plugin
+      - name: Build PPSSPP Plugin & App
         run: |
           export PSPSDK=$(psp-config --pspsdk-path)
           export PSPDEV=$(psp-config --pspdev-path)
           export PATH=$PATH:$PSPDEV/bin
 
-          make -C ppsspp clean || true
-          make -C ppsspp
+          make ppsspp
 
       # -------------------------------------------------------
       # 📦 Prepare PPSSPP artifact
@@ -175,7 +174,7 @@ jobs:
           mkdir -p release_ppsspp/PSP/GAME/GameDiary
           cp ppsspp/GameDiaryPPSSPP.prx release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
           cp ppsspp/plugin.ini release_ppsspp/PSP/PLUGINS/GameDiaryPPSSPP/
-          cp EBOOT.PBP release_ppsspp/PSP/GAME/GameDiary/EBOOT.PBP
+          cp ppsspp/EBOOT.PBP release_ppsspp/PSP/GAME/GameDiary/EBOOT.PBP
 
           cd release_ppsspp
           echo "📂 PPSSPP structure:"
