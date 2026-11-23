@@ -257,8 +257,23 @@ void info_check_version_flow(void) {
         renderer_swap_buffers();
     }
 
+#ifdef GDIARY_PPSSPP_BUILD
+    int state = 0;
+    sceNetApctlGetState(&state);
+    debug_log("NET", "Post-netconf APCTL state: %d", state);
+    if (state != 4) {
+        int con_ret = sceNetApctlConnect(1);
+        debug_log("NET", "sceNetApctlConnect(1) returned: 0x%08X", con_ret);
+        for (int wait_i = 0; wait_i < 60 && state != 4; wait_i++) {
+            sceKernelDelayThread(16000);
+            sceNetApctlGetState(&state);
+        }
+        debug_log("NET", "APCTL state after wait loop: %d", state);
+    }
+#else
     int state = 0; // PSP_NET_APCTL_STATE_DISCONNECTED
     sceNetApctlGetState(&state);
+#endif
 
     if (state != 4) { // PSP_NET_APCTL_STATE_GOT_IP
         debug_log("NET", "No IP after netconf wait, final state: %d", state);
@@ -273,7 +288,11 @@ void info_check_version_flow(void) {
     g_http_ret = -1;
     memset(g_http_json_buf, 0, sizeof(g_http_json_buf));
 
+#ifdef GDIARY_PPSSPP_BUILD
+    SceUID thid = sceKernelCreateThread("http_worker", http_worker_thread, 0x18, 0x10000, 0, 0);
+#else
     SceUID thid = sceKernelCreateThread("http_worker", http_worker_thread, 0x20, 0x10000, 0, 0);
+#endif
     if (thid >= 0) {
         debug_log("HTTP", "Worker thread created (ID: 0x%08X)", thid);
         sceKernelStartThread(thid, 0, 0);
@@ -295,7 +314,11 @@ void info_check_version_flow(void) {
         
         /* Yield execution to other threads (like the http_worker)
          * to prevent the main loop from starving the network task. */
+#ifdef GDIARY_PPSSPP_BUILD
+        sceKernelDelayThread(1000);
+#else
         sceKernelDelayThread(0);
+#endif
     }
 
     /* Release the kernel thread object now that it has finished.

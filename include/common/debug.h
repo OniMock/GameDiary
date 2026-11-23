@@ -32,4 +32,12 @@ void debug_init(void);
  */
 void debug_log(const char* module, const char* fmt, ...);
 
+#ifdef GDIARY_PPSSPP_BUILD
+/**
+ * @brief Direct diagnostic logger to ms0:/PSP/COMMON/GameDiary/tracker.log
+ * Used exclusively for PPSSPP troubleshooting.
+ */
+void ppsspp_tracker_log(const char *fmt, ...);
+#endif
+
 #endif // GAMEDIARY_DEBUG_H

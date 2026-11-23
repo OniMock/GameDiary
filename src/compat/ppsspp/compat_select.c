@@ -27,7 +27,7 @@
 #include <pspthreadman.h>
 #include <pspnet_inet.h>
 
-#define SELECT_POLLING_DELAY_IN_US 100
+#define SELECT_POLLING_DELAY_IN_US 2000
 #define __FILENO_MAX 1024
 
 /* Internal PSPSDK libcglue descriptor map definitions (verified against DWARF & fdman.h) */

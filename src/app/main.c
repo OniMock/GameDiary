@@ -60,6 +60,10 @@ int main(int argc, char *argv[]) {
     setup_callbacks();
     debug_init(); // Initialize debugger & create directories
 
+#ifdef GDIARY_PPSSPP_BUILD
+    ppsspp_tracker_log("[GameDiaryApp] main() entered on PPSSPP (argc=%d)\n", argc);
+#endif
+
     /* Core Rendering & UI
      * Font data is embedded in the binary via font_*_embed.c — no file I/O needed.
      * Works identically on real PSP and PPSSPP without copying any extra files. */

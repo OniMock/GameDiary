@@ -18,34 +18,6 @@ LIB_SRCS := lib/cJSON/cJSON.c lib/qrcodegen/qrcodegen.c
 
 SRCS := $(APP_SRCS) $(COMMON_SRCS) $(LIB_SRCS)
 
-ifeq ($(PPSSPP), 1)
-TARGET = ppsspp/GameDiaryApp
-PSP_EBOOT = ppsspp/EBOOT.PBP
-PSP_EBOOT_SFO = ppsspp/PARAM.SFO
-OBJDIR = obj/app_ppsspp
-SRCS += src/compat/ppsspp/compat_select.c
-CFLAGS += -DGDIARY_PPSSPP_BUILD
-else
-TARGET = GameDiaryApp
-PSP_EBOOT = EBOOT.PBP
-PSP_EBOOT_SFO = PARAM.SFO
-OBJDIR = obj/app
-endif
-
-OBJS := $(addprefix $(OBJDIR)/, $(SRCS:.c=.o))
-OBJS := $(OBJS:.cpp=.o)
-
-# -----------------------------------------------------------------------
-# Rules
-# -----------------------------------------------------------------------
-$(OBJDIR)/%.o: %.c
-	@mkdir -p $(dir $@)
-	$(CC) $(CFLAGS) -c -o $@ $<
-
-$(OBJDIR)/%.o: %.cpp
-	@mkdir -p $(dir $@)
-	$(CXX) $(CXXFLAGS) -c -o $@ $<
-
 # -----------------------------------------------------------------------
 # Compiler / flags
 # -----------------------------------------------------------------------
@@ -80,11 +52,39 @@ ifeq ($(DEBUG), 1)
 CFLAGS += -DGDIARY_DEBUG
 endif
 
+ifeq ($(PPSSPP), 1)
+TARGET = ppsspp/GameDiaryApp
+PSP_EBOOT = ppsspp/EBOOT.PBP
+PSP_EBOOT_SFO = ppsspp/PARAM.SFO
+OBJDIR = obj/app_ppsspp
+SRCS += src/compat/ppsspp/compat_select.c
+CFLAGS += -DGDIARY_PPSSPP_BUILD
+else
+TARGET = GameDiaryApp
+PSP_EBOOT = EBOOT.PBP
+PSP_EBOOT_SFO = PARAM.SFO
+OBJDIR = obj/app
+endif
+
+OBJS := $(addprefix $(OBJDIR)/, $(SRCS:.c=.o))
+OBJS := $(OBJS:.cpp=.o)
+
 CXXFLAGS = $(CFLAGS)
 ASFLAGS  = $(CFLAGS)
 
 # C++ compiler (importante no PSP)
 CXX = psp-g++
+
+# -----------------------------------------------------------------------
+# Rules
+# -----------------------------------------------------------------------
+$(OBJDIR)/%.o: %.c
+	@mkdir -p $(dir $@)
+	$(CC) $(CFLAGS) -c -o $@ $<
+
+$(OBJDIR)/%.o: %.cpp
+	@mkdir -p $(dir $@)
+	$(CXX) $(CXXFLAGS) -c -o $@ $<
 
 # -----------------------------------------------------------------------
 # Build type (APP ONLY)

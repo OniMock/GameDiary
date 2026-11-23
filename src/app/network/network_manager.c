@@ -16,6 +16,7 @@
 #include <pspnet.h>
 #include <pspnet_inet.h>
 #include <pspnet_apctl.h>
+#include <pspnet_resolver.h>
 #include <curl/curl.h>
 
 #define NET_MEMORY_SIZE  (128 * 1024)
@@ -34,6 +35,32 @@ int network_manager_init(void) {
     sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
     sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
     
+#ifdef GDIARY_PPSSPP_BUILD
+    debug_log("NET", "network_manager_init: loading modules...");
+    ret = sceUtilityLoadNetModule(PSP_NET_MODULE_COMMON);
+    debug_log("NET", "sceUtilityLoadNetModule(COMMON): 0x%08X", ret);
+    ret = sceUtilityLoadNetModule(PSP_NET_MODULE_INET);
+    debug_log("NET", "sceUtilityLoadNetModule(INET): 0x%08X", ret);
+
+    ret = sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024);
+    debug_log("NET", "sceNetInit: 0x%08X", ret);
+
+    ret = sceNetInetInit();
+    debug_log("NET", "sceNetInetInit: 0x%08X", ret);
+
+    ret = sceNetResolverInit();
+    debug_log("NET", "sceNetResolverInit: 0x%08X", ret);
+
+    ret = sceNetApctlInit(0x8000, 48);
+    debug_log("NET", "sceNetApctlInit: 0x%08X", ret);
+
+    curl_global_init(CURL_GLOBAL_ALL);
+
+    g_network_initialized = 1;
+    debug_log("NET", "Network modules initialized for PPSSPP.");
+    
+    return 0;
+#else
     if ((ret = sceNetInit(128 * 1024, 42, 4 * 1024, 42, 4 * 1024)) < 0) {
         debug_log("NET", "sceNetInit() failed: 0x%08X", ret);
         return 0; // Notice how we don't abort! If OS is holding the stack, we just use it anyway.
@@ -55,9 +82,16 @@ int network_manager_init(void) {
     debug_log("NET", "Network modules initialized.");
     
     return 0;
+#endif
 }
 
 void network_manager_shutdown(void) {
+#ifdef GDIARY_PPSSPP_BUILD
+    /* On PPSSPP, unloading network modules and tearing down the net stack
+     * during a session corrupts socket state for subsequent calls. Keep the
+     * network stack resident across the session. */
+    return;
+#else
     if (!g_network_initialized) return;
 
     debug_log("NET", "Shutting down network subsystems...");
@@ -73,4 +107,5 @@ void network_manager_shutdown(void) {
 
     g_network_initialized = 0;
     debug_log("NET", "Network successfully unloaded.");
+#endif
 }

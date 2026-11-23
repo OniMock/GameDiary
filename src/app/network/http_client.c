@@ -101,6 +101,9 @@ static int http_client_do_request(const char* url, char* out_buf, size_t buf_siz
         curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
 
         // Timeout and safety
+#ifdef GDIARY_PPSSPP_BUILD
+        curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+#endif
         curl_easy_setopt(curl, CURLOPT_TIMEOUT, HTTP_TIMEOUT_SEC);
         curl_easy_setopt(curl, CURLOPT_FOLLOWLOCATION, 1L);
     }
@@ -116,7 +119,7 @@ static int http_client_do_request(const char* url, char* out_buf, size_t buf_siz
 
     int ret = -1;
     if (res != CURLE_OK) {
-        debug_log("HTTP", "curl_easy_perform failed: %s", curl_easy_strerror(res));
+        debug_log("HTTP", "curl_easy_perform failed: %s (code %d)", curl_easy_strerror(res), (int)res);
     } else {
         long response_code = 0;
         curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &response_code);
@@ -224,6 +227,9 @@ int http_client_upload_backup(const char* json_data, char* out_id, size_t id_buf
     curl_easy_setopt(curl, CURLOPT_NOSIGNAL, 1L);
     curl_easy_setopt(curl, CURLOPT_IPRESOLVE, CURL_IPRESOLVE_V4);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, "GameDiary/0.1.1 (PSP)");
+#ifdef GDIARY_PPSSPP_BUILD
+    curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT, 10L);
+#endif
     curl_easy_setopt(curl, CURLOPT_TIMEOUT, 15L);
 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curl_write_cb);
@@ -245,7 +251,7 @@ int http_client_upload_backup(const char* json_data, char* out_id, size_t id_buf
     }
 
     if (res != CURLE_OK) {
-        debug_log("HTTP", "curl_easy_perform failed: %s", curl_easy_strerror(res));
+        debug_log("HTTP", "curl_easy_perform POST failed: %s (code %d)", curl_easy_strerror(res), (int)res);
         curl_easy_cleanup(curl);
         return -2;
     }

@@ -130,7 +130,54 @@ static int mini_snprintf(char* buffer, size_t n, const char* format, ...) {
 #define _vsnprintf vsnprintf
 #endif
 
+#ifdef GDIARY_PPSSPP_BUILD
+void ppsspp_tracker_log(const char *fmt, ...) {
+    const char *prefix = utils_get_device_prefix();
+    if (!prefix || !prefix[0]) prefix = "ms0:";
+
+    char path[128];
+    char psp_dir[64];
+    char common_dir[64];
+    char gd_dir[64];
+
+    snprintf(psp_dir, sizeof(psp_dir), "%s/PSP", prefix);
+    snprintf(common_dir, sizeof(common_dir), "%s/PSP/COMMON", prefix);
+    snprintf(gd_dir, sizeof(gd_dir), "%s/PSP/COMMON/GameDiary", prefix);
+
+    sceIoMkdir(psp_dir, 0777);
+    sceIoMkdir(common_dir, 0777);
+    sceIoMkdir(gd_dir, 0777);
+
+    snprintf(path, sizeof(path), "%s/PSP/COMMON/GameDiary/tracker.log", prefix);
+    SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    if (fd < 0 && strcmp(prefix, "ms0:") != 0) {
+        sceIoMkdir("ms0:/PSP", 0777);
+        sceIoMkdir("ms0:/PSP/COMMON", 0777);
+        sceIoMkdir("ms0:/PSP/COMMON/GameDiary", 0777);
+        fd = sceIoOpen("ms0:/PSP/COMMON/GameDiary/tracker.log", PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    }
+    if (fd >= 0) {
+        char buf[512];
+        va_list args;
+        va_start(args, fmt);
+        _vsnprintf(buf, sizeof(buf), fmt, args);
+        va_end(args);
+        sceIoWrite(fd, buf, strlen(buf));
+        sceIoClose(fd);
+    }
+}
+#endif
+
 void debug_log(const char* module, const char* fmt, ...) {
+#ifdef GDIARY_PPSSPP_BUILD
+    char msg_buf[512];
+    va_list args;
+    va_start(args, fmt);
+    _vsnprintf(msg_buf, sizeof(msg_buf), fmt, args);
+    va_end(args);
+    ppsspp_tracker_log("[GameDiaryApp] [%s] %s\n", module, msg_buf);
+    return;
+#endif
 #ifndef GDIARY_DEBUG
     return;
 #endif
