@@ -182,6 +182,10 @@ int    sceKernelReferThreadStatus(SceUID thid, SceKernelThreadInfo *info);
 /* Mock Testing & Failure Injection API */
 void   mock_set_active_modules(const SceKernelModuleInfo *modules, int count);
 void   mock_reset_active_modules(void);
+void   mock_set_tz_offset_s(int offset_s);
+void   mock_set_dst_rule(u64 threshold_local_tick, int post_offset_s);
+int    mock_tz_get_offset_for_local_tick(u64 local_tick);
+int    mock_tz_get_current_offset_s(void);
 void   mock_vfs_reset(void);
 int    mock_vfs_write_file(const char *path, const void *data, size_t size);
 int    mock_vfs_read_file(const char *path, void *data, size_t max_size, size_t *out_size);
@@ -207,9 +211,11 @@ void   mock_set_fail_open(int fail);
 void   mock_set_fail_open_skip(int skip, int count);
 void   mock_set_fail_read(int count);
 void   mock_set_fail_write(int count);
+void   mock_set_fail_close(int count);
 void   mock_set_fail_write_skip(int skip, int count);
 void   mock_set_write_limit(size_t limit);
 void   mock_set_fail_sync(int count);
+void   mock_set_fail_sync_skip(int skip, int count);
 void   mock_set_fail_rename(int fail);
 void   mock_set_fail_remove(int fail);
 void   mock_set_fail_getstat(int fail);
@@ -221,6 +227,94 @@ void   mock_set_fail_malloc(int count);
 void   mock_set_fail_malloc_skip(int skip, int count);
 void   mock_set_simulated_tick(u64 tick);
 void   mock_set_simulated_mtime(const char *path, u16 year, u8 month, u8 day, u8 hour, u8 minute, u8 second);
+
+/* Mock Controller Definitions */
+#define PSP_CTRL_SELECT    0x00000001
+#define PSP_CTRL_START     0x00000008
+#define PSP_CTRL_UP        0x00000010
+#define PSP_CTRL_RIGHT     0x00000020
+#define PSP_CTRL_DOWN      0x00000040
+#define PSP_CTRL_LEFT      0x00000080
+#define PSP_CTRL_LTRIGGER  0x00000100
+#define PSP_CTRL_RTRIGGER  0x00000200
+#define PSP_CTRL_TRIANGLE  0x00001000
+#define PSP_CTRL_CIRCLE    0x00002000
+#define PSP_CTRL_CROSS     0x00004000
+#define PSP_CTRL_SQUARE    0x00008000
+
+typedef struct {
+    u32 TimeStamp;
+    u32 Buttons;
+    u8  Lx;
+    u8  Ly;
+    u8  Rsrv[6];
+} SceCtrlData;
+
+int  sceCtrlPeekBufferPositive(SceCtrlData *pad_data, int count);
+void mock_ctrl_set_buttons(u32 buttons);
+
+/* Mock Display Definitions */
+#define PSP_DISPLAY_SETBUF_IMMEDIATE 0
+#define PSP_DISPLAY_SETBUF_NEXTFRAME 1
+
+#define PSP_DISPLAY_PIXEL_FORMAT_565  0
+#define PSP_DISPLAY_PIXEL_FORMAT_5551 1
+#define PSP_DISPLAY_PIXEL_FORMAT_4444 2
+#define PSP_DISPLAY_PIXEL_FORMAT_8888 3
+
+int  sceDisplayGetFrameBuf(void **topaddr, int *bufferwidth, int *pixelformat, int sync);
+int  sceDisplayWaitVblankStart(void);
+void mock_display_set_framebuf(void *topaddr, int bufferwidth, int pixelformat);
+
+/* Mock Semaphore Definitions */
+SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal, int maxVal, void *option);
+int    sceKernelDeleteSema(SceUID semaid);
+int    sceKernelWaitSema(SceUID semaid, int signal, SceUInt *timeout);
+int    sceKernelPollSema(SceUID semaid, int signal);
+int    sceKernelSignalSema(SceUID semaid, int signal);
+
+void   mock_sema_reset(void);
+void   mock_sema_set_fail_create(int fail);
+void   mock_sema_force_busy(int busy);
+int    mock_sema_get_delete_count(void);
+
+/* Mock GE Definitions */
+typedef struct {
+    unsigned int context[128];
+} PspGeContext;
+
+typedef struct PspGeListArgs {
+    unsigned int size;
+    PspGeContext* context;
+    u32 numStacks;
+    void *stacks;
+} PspGeListArgs;
+
+int  sceGeSaveContext(PspGeContext *context);
+int  sceGeRestoreContext(PspGeContext *context);
+int  sceGeListEnQueue(const void *list, void *stall, int cbid, PspGeListArgs *arg);
+int  sceGeListSync(int dlid, int mode);
+int  sceGeDrawSync(int mode);
+int  sceGeListDeQueue(int dlid);
+
+void mock_ge_reset(void);
+void mock_ge_set_draw_sync_result(int res);
+void mock_ge_set_save_context_result(int res);
+void mock_ge_set_enqueue_result(int dlid);
+void mock_ge_set_list_sync_result(int res);
+void mock_ge_set_dequeue_result(int res);
+void mock_ge_set_restore_context_result(int res);
+int  mock_ge_get_save_context_calls(void);
+int  mock_ge_get_restore_context_calls(void);
+int  mock_ge_get_enqueue_calls(void);
+int  mock_ge_get_dequeue_calls(void);
+int  mock_ge_get_list_sync_calls(void);
+int  mock_ge_get_draw_sync_calls(void);
+const PspGeListArgs *mock_ge_get_last_list_args(void);
+
+static inline void sceKernelDcacheWritebackRange(const void *p, unsigned int size) {
+    (void)p; (void)size;
+}
 
 void  *mock_malloc(size_t size);
 void   mock_free(void *ptr);

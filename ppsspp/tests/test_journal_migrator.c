@@ -125,8 +125,32 @@ TEST_CASE(test_migrator_error_cases) {
     ASSERT_EQ(journal_migrator_run("ms0:/read_fail.dat", "jr", "rcpt", &r), GDIARY_ERR_IO);
 }
 
+TEST_CASE(test_migrator_tail_crc_and_tail_read_error) {
+    mock_vfs_reset();
+    const char *legacy = "ms0:/legacy_tail.dat";
+    const char *jr = "ms0:/jr_tail";
+    const char *rcpt = "ms0:/rcpt_tail.dat";
+
+    /* 1 valid 32B record + 17B trailing partial bytes => total_read < file_size */
+    u8 buf[49];
+    memset(buf, 0x5A, sizeof(buf));
+    write_v1_record(buf, 1, 1, 555, 10, 1700000100U);
+    mock_vfs_write_file(legacy, buf, sizeof(buf));
+
+    MigrationReceipt out_rcpt;
+    ASSERT_EQ(journal_migrator_run(legacy, jr, rcpt, &out_rcpt), GDIARY_OK);
+    ASSERT_EQ(out_rcpt.target_v2_records, 1);
+
+    /* Fail lseek during tail CRC scan (skip initial lseek(SEEK_END), fail if needed) or test corrupt tail */
+    mock_vfs_reset();
+    mock_vfs_write_file(legacy, buf, sizeof(buf));
+    mock_set_fail_read(1);
+    ASSERT_EQ(journal_migrator_run(legacy, jr, rcpt, &out_rcpt), GDIARY_ERR_IO);
+}
+
 void run_journal_migrator_tests(void) {
     RUN_TEST(test_migrator_check_needed);
     RUN_TEST(test_migrator_run_success);
     RUN_TEST(test_migrator_error_cases);
+    RUN_TEST(test_migrator_tail_crc_and_tail_read_error);
 }

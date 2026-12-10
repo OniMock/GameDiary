@@ -58,6 +58,10 @@ int main_test_wait_tick_or_stop(SceUInt usec);
 int main_test_tracker_thread_entry(SceSize args, void *argp);
 int main_test_get_shutdown_status(void);
 void main_test_set_shutdown_status(int s);
+int main_test_get_load_state_osd_pending(void);
+void main_test_set_error_cause(int c);
+int main_test_get_error_cause(void);
+int main_test_reconcile_with_disk(const DetectedGameInfo *info);
 
 /* 1. Encerramento enquanto o worker está aguardando o intervalo normal */
 TEST_CASE(test_shutdown_while_worker_waiting_normal_interval) {
@@ -1398,6 +1402,30 @@ TEST_CASE(test_gamediary_self_exclusion_skips_recovery) {
     mock_reset_active_modules();
 }
 
+TEST_CASE(test_main_testing_accessors_and_reconcile) {
+    mock_vfs_reset();
+    mock_thread_evf_reset();
+
+    /* Exercise main_test_get_load_state_osd_pending() */
+    int pending = main_test_get_load_state_osd_pending();
+    ASSERT_TRUE(pending == 0 || pending == 1);
+
+    /* Exercise main_test_set_error_cause() / main_test_get_error_cause() */
+    main_test_set_error_cause(2);
+    ASSERT_EQ(main_test_get_error_cause(), 2);
+    main_test_set_error_cause(0);
+    ASSERT_EQ(main_test_get_error_cause(), 0);
+
+    /* Exercise main_test_reconcile_with_disk() with valid game info */
+    DetectedGameInfo info;
+    memset(&info, 0, sizeof(info));
+    strncpy(info.game_id, "ULUS10160", sizeof(info.game_id) - 1);
+    strncpy(info.game_title, "Test Game", sizeof(info.game_title) - 1);
+    info.is_identified = 1;
+    int rec_res = main_test_reconcile_with_disk(&info);
+    ASSERT_EQ(rec_res, 1 /* tracking ON by default */);
+}
+
 void run_module_lifecycle_tests(void) {
     RUN_TEST(test_shutdown_while_worker_waiting_normal_interval);
     RUN_TEST(test_shutdown_while_worker_executes_tick);
@@ -1443,4 +1471,5 @@ void run_module_lifecycle_tests(void) {
     RUN_TEST(test_host_sequence_load_exec_frees_stack_before_io_sync_triggers_uaf);
     RUN_TEST(test_host_sequence_cpu_shutdown_frees_stack_before_io_sync_triggers_uaf);
     RUN_TEST(test_gamediary_self_exclusion_skips_recovery);
+    RUN_TEST(test_main_testing_accessors_and_reconcile);
 }

@@ -510,7 +510,8 @@ static int adopt_external_database_transactional(const char *db,
     return GDIARY_OK;
 }
 
-static int do_clean_init(const char *games_path, const char *sessions_path, const char *manifest_path) {
+static int do_clean_init(const char *db, const char *games_path, const char *sessions_path,
+                         const char *manifest_path, const char *backup_manifest_path) {
     RecGameHeader header;
     memset(&header, 0, sizeof(header));
     header.magic = 0x444D4147;
@@ -532,6 +533,16 @@ static int do_clean_init(const char *games_path, const char *sessions_path, cons
 
     sceIoSync("ms0:", 0);
     write_manifest(manifest_path, 1, games_path, sessions_path);
+
+    if (db && backup_manifest_path) {
+        char gbak1[256], sbak1[256];
+        snprintf(gbak1, sizeof(gbak1), "%s/games.gen_1.bak", db);
+        snprintf(sbak1, sizeof(sbak1), "%s/sessions.gen_1.bak", db);
+        if (copy_rec_file(games_path, gbak1) == GDIARY_OK &&
+            copy_rec_file(sessions_path, sbak1) == GDIARY_OK) {
+            write_backup_manifest(backup_manifest_path, 1, gbak1, sbak1);
+        }
+    }
     return GDIARY_OK;
 }
 
@@ -817,7 +828,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
 
     if (has_any_journals) {
         /* Initialize blank database and run consolidation to rebuild */
-        do_clean_init(games_path, sessions_path, manifest_path);
+        do_clean_init(db, games_path, sessions_path, manifest_path, backup_manifest_path);
         ConsolidatorContext cctx;
         if (journal_consolidator_init(&cctx, db, jr) == GDIARY_OK) {
             journal_consolidator_run(&cctx);
@@ -831,7 +842,7 @@ int recovery_manager_check_and_recover(const char *db_dir,
     }
 
     /* Clean initialization */
-    do_clean_init(games_path, sessions_path, manifest_path);
+    do_clean_init(db, games_path, sessions_path, manifest_path, backup_manifest_path);
     out_result->status = RECOVERY_CLEAN_INIT;
     out_result->generation_id = 1;
     snprintf(out_result->details, sizeof(out_result->details), "Clean database initialized [reason: %.80s]", incoherence_reason);

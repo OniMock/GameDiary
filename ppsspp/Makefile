@@ -13,12 +13,20 @@ OBJS = src/main.o src/poc_tests.o \
        src/journal_migrator.o \
        src/icon_capture.o \
        src/tracker_core.o \
+       src/tracker_db.o \
        src/plugin_config.o \
+       src/input_combo.o \
+       src/osd_notification.o \
+       src/real_clock.o \
        ../src/common/storage.o \
        ../src/common/utils.o
 
 INCDIR = include ../include ../lib
 CFLAGS = -O2 -Os -G0 -Wall -Wextra -fshort-wchar -fno-pic -mno-check-zero-division -Iinclude -I../include -I../lib
+ifeq ($(HOMOLOG),1)
+OBJS += src/b7_homolog.o
+CFLAGS += -DB7_HOMOLOG_HARNESS
+endif
 CXXFLAGS = $(CFLAGS) -fno-exceptions -fno-rtti
 ASFLAGS = $(CFLAGS)
 
@@ -34,7 +42,7 @@ USE_PSPSDK_LIBS = 1
 
 LDFLAGS += -nostartfiles
 
-LIBS = -lpsprtc -lpspctrl -lpspdisplay -lgcc
+LIBS = -lpspge -lpsprtc -lpspctrl -lpspdisplay -lgcc
 
 PSPSDK = $(shell psp-config --pspsdk-path)
 include $(PSPSDK)/lib/build.mak

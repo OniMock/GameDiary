@@ -282,7 +282,7 @@ TEST_CASE(test_plugin_config_missing_file_defaults) {
 
     plugin_config_init();
     const PluginConfigRuntime *cfg = plugin_config_get();
-    ASSERT_EQ(cfg->hotkey_enabled, 0);
+    ASSERT_EQ(cfg->hotkey_enabled, 1);
     ASSERT_EQ(cfg->icon_enabled, 1);
     ASSERT_EQ(cfg->capture_psp, 1);
     ASSERT_EQ(cfg->capture_ps1, 1);
@@ -302,7 +302,7 @@ TEST_CASE(test_plugin_config_truncated_file) {
     plugin_config_init();
     const PluginConfigRuntime *cfg = plugin_config_get();
     /* Safe fallback applied */
-    ASSERT_EQ(cfg->hotkey_enabled, 0);
+    ASSERT_EQ(cfg->hotkey_enabled, 1);
     ASSERT_EQ(cfg->icon_enabled, 1);
     ASSERT_EQ(cfg->capture_psp, 1);
 }
@@ -314,7 +314,7 @@ TEST_CASE(test_plugin_config_empty_file) {
 
     plugin_config_init();
     const PluginConfigRuntime *cfg = plugin_config_get();
-    ASSERT_EQ(cfg->hotkey_enabled, 0);
+    ASSERT_EQ(cfg->hotkey_enabled, 1);
     ASSERT_EQ(cfg->icon_enabled, 1);
     ASSERT_EQ(cfg->capture_psp, 1);
 }
@@ -330,7 +330,7 @@ TEST_CASE(test_plugin_config_unexpected_size) {
     plugin_config_init();
     const PluginConfigRuntime *cfg = plugin_config_get();
     /* Must reject and keep safe defaults */
-    ASSERT_EQ(cfg->hotkey_enabled, 0);
+    ASSERT_EQ(cfg->hotkey_enabled, 1);
     ASSERT_EQ(cfg->icon_enabled, 1);
     ASSERT_EQ(cfg->capture_psp, 1);
 }
@@ -544,6 +544,57 @@ TEST_CASE(test_plugin_config_boot_consolidation_when_current_game_disabled) {
     ASSERT_EQ(stat.st_size, sizeof(SessionEntry)); /* Exactly 1 session entry = 12 bytes! */
 }
 
+TEST_CASE(test_plugin_config_set_tracker_and_write_errors) {
+    mock_vfs_reset();
+
+    /* Initialize default config and toggle tracker via plugin_config_set_tracker_enabled */
+    plugin_config_init();
+    ASSERT_EQ(plugin_config_set_tracker_enabled(0), 0);
+    ASSERT_EQ(plugin_config_is_tracker_enabled(), 0);
+    ASSERT_EQ(plugin_config_set_tracker_enabled(1), 0);
+    ASSERT_EQ(plugin_config_is_tracker_enabled(), 1);
+
+    /* NULL path falls back to PLUGIN_CONFIG_DEFAULT_PATH */
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path(NULL, 0), 0);
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path(NULL, 1), 0);
+
+    /* Open failure on .tmp write (1st open reads existing file, 2nd open creates .tmp -> L233) */
+    PluginConfigFile err_cfg;
+    create_plugin_dat_v4(&err_cfg, 1, 1, 1, 1, 1, 1, 1);
+    mock_vfs_write_file("ms0:/cfg_err.dat", &err_cfg, sizeof(err_cfg));
+    mock_set_fail_open_skip(1, 1);
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path("ms0:/cfg_err.dat", 0), -1);
+    mock_set_fail_open_skip(0, 0);
+
+    /* Rename failure falls back to direct target_path write and still succeeds */
+    mock_set_fail_rename(1);
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path("ms0:/cfg_fallback.dat", 0), 0);
+    mock_set_fail_rename(0);
+    ASSERT_TRUE(mock_vfs_file_exists("ms0:/cfg_fallback.dat"));
+
+    /* Write failure cleans up .tmp and returns -2 */
+    mock_set_fail_write(1);
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path("ms0:/cfg_werr.dat", 0), -2);
+    mock_set_fail_write(0);
+
+    /* v1 plugin.dat upgrade path inside plugin_config_set_tracker_enabled_with_path */
+    PluginConfigFile v1cfg;
+    memset(&v1cfg, 0, sizeof(v1cfg));
+    v1cfg.version = PLUGIN_CONFIG_VERSION_V1;
+    v1cfg.hotkey_enabled = 1;
+    mock_vfs_write_file("ms0:/cfg_v1.dat", &v1cfg, sizeof(v1cfg));
+    ASSERT_EQ(plugin_config_set_tracker_enabled_with_path("ms0:/cfg_v1.dat", 0), 0);
+
+    /* clear_legacy_tracker_disabled_with_path error paths */
+    ASSERT_EQ(plugin_config_clear_legacy_tracker_disabled_with_path("ms0:/missing_cfg.dat"), -1);
+    mock_set_fail_write(1);
+    ASSERT_EQ(plugin_config_clear_legacy_tracker_disabled_with_path("ms0:/cfg_v1.dat"), -2);
+    mock_set_fail_write(0);
+    mock_set_fail_rename(1);
+    ASSERT_EQ(plugin_config_clear_legacy_tracker_disabled_with_path("ms0:/cfg_v1.dat"), 0);
+    mock_set_fail_rename(0);
+}
+
 void run_plugin_config_tests(void) {
     RUN_TEST(test_plugin_config_all_enabled);
     RUN_TEST(test_plugin_config_all_disabled);
@@ -560,4 +611,5 @@ void run_plugin_config_tests(void) {
     RUN_TEST(test_plugin_config_sfo_category_pa_detected_as_psp_app);
     RUN_TEST(test_plugin_config_psp_app_directory_discovery);
     RUN_TEST(test_plugin_config_boot_consolidation_when_current_game_disabled);
+    RUN_TEST(test_plugin_config_set_tracker_and_write_errors);
 }

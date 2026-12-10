@@ -685,6 +685,175 @@ TEST_CASE(test_recovery_external_interrupted_during_consolidation_manifest) {
     ASSERT_EQ(cman.generation_id, 1);
 }
 
+TEST_CASE(test_recovery_external_games_dat_error_matrix) {
+    mock_vfs_reset();
+    const char *db = "ms0:/ext_err";
+    const char *jr = "ms0:/ext_err/journals";
+    const char *gpath = "ms0:/ext_err/games.dat";
+    const char *spath = "ms0:/ext_err/sessions.dat";
+    RecoveryResult res;
+
+    /* Helper: establish Gen 1 backup so subsequent corruptions hit validate_paired_db_coherent() */
+    helper_stage_external_db(db, 2, 0, 0, 0);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.generation_id, 1);
+
+    /* 1. games.dat removed -> TIER2_RESTORE */
+    sceIoRemove(gpath);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 2. games.dat smaller than header -> TIER2_RESTORE */
+    mock_vfs_write_file(gpath, "BAD", 3);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 3. Bad primary magic -> TIER2_RESTORE */
+    u8 hdr[64];
+    memset(hdr, 0, sizeof(hdr));
+    put_le32(&hdr[0], 0xDEADBEEF);
+    mock_vfs_write_file(gpath, hdr, sizeof(hdr));
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 4. Unsupported version (!= 3) -> TIER2_RESTORE */
+    put_le32(&hdr[0], 0x4D414747); /* 'GGAM' */
+    put_le32(&hdr[4], 2);
+    mock_vfs_write_file(gpath, hdr, sizeof(hdr));
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 5. Incomplete write (ready_flag != 0x52454144) -> TIER2_RESTORE */
+    put_le32(&hdr[4], 3);
+    put_le32(&hdr[12], 0);
+    mock_vfs_write_file(gpath, hdr, sizeof(hdr));
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 6. Valid quick-header with num_entries == 0 and unexpected size 48B -> validate_external_database L242-245 -> TIER2_RESTORE */
+    u8 zero_hdr[48];
+    memset(zero_hdr, 0, sizeof(zero_hdr));
+    GameRegistryHeader zhdr;
+    memset(&zhdr, 0, sizeof(zhdr));
+    zhdr.magic = GAMEDIARY_MAGIC;
+    zhdr.version = 3;
+    zhdr.num_entries = 0;
+    zhdr.next_uid = 1;
+    zhdr.ready_flag = GAMEDIARY_MAGIC;
+    zhdr.checksum = helper_calc_checksum(&zhdr, sizeof(zhdr), offsetof(GameRegistryHeader, checksum));
+    memcpy(zero_hdr, &zhdr, sizeof(zhdr));
+    mock_vfs_write_file(gpath, zero_hdr, sizeof(zero_hdr));
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 7. Valid quick-header (num_entries == 1, generation_id == 0) with mismatched trailing header -> L269-271 -> TIER2_RESTORE */
+    helper_stage_external_db(db, 1, 0, 0, 0);
+    size_t gsz = mock_vfs_get_file_size(gpath);
+    u8 *gbuf = (u8 *)malloc(gsz);
+    mock_vfs_read_file(gpath, gbuf, gsz, NULL);
+    put_le32(&gbuf[sizeof(GameRegistryHeader) + sizeof(GameEntry) + 8], 99); /* corrupt trailing num_entries only */
+    mock_vfs_write_file(gpath, gbuf, gsz);
+    free(gbuf);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 8. Valid quick-header (num_entries == 1) with empty game_id -> L314-317 -> TIER2_RESTORE */
+    helper_stage_external_db(db, 1, 0, 0, 0);
+    gsz = mock_vfs_get_file_size(gpath);
+    gbuf = (u8 *)malloc(gsz);
+    mock_vfs_read_file(gpath, gbuf, gsz, NULL);
+    memset(&gbuf[sizeof(GameRegistryHeader) + 4], 0, 16); /* clear game_id */
+    mock_vfs_write_file(gpath, gbuf, gsz);
+    free(gbuf);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 9. Valid games.dat + session duration >= 1000000000U -> L375-378 -> TIER2_RESTORE */
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    u8 sbad[12];
+    mock_vfs_read_file(spath, sbad, 12, NULL);
+    put_le32(&sbad[4], 1000000000U); /* absurd duration */
+    mock_vfs_write_file(spath, sbad, 12);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 10. Valid games.dat + sessions.dat misaligned size -> TIER2_RESTORE */
+    helper_stage_external_db(db, 1, 0, 0, 0);
+    mock_vfs_write_file(spath, "MISALIGN", 8);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 11. OOM on valid_uids (L280-282) and OOM on sbuf (L339-342) -> TIER2_RESTORE */
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    mock_set_fail_malloc(1);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    mock_set_fail_malloc(0);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    mock_set_fail_malloc_skip(1, 1); /* valid_uids ok, sbuf OOM */
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    mock_set_fail_malloc(0);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 12. Write/rename failures during adopt_external_database_transactional (with 1 session so sbak_tmp is written!) */
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    mock_set_fail_write(1);
+    recovery_manager_check_and_recover(db, jr, &res);
+    mock_set_fail_write(0);
+
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    mock_set_fail_write_skip(1, 1); /* gbak_tmp ok, sbak_tmp write fails -> L449-451 */
+    recovery_manager_check_and_recover(db, jr, &res);
+    mock_set_fail_write_skip(0, 0);
+
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    mock_set_fail_rename(1); /* L466-468 */
+    recovery_manager_check_and_recover(db, jr, &res);
+    mock_set_fail_rename(0);
+
+    /* 13. PSP additions desync: valid 12B session appended while games.dat stays at Gen 1 -> L626-627 */
+    helper_stage_external_db(db, 1, 0, 0, 0);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    u8 psp_sess[12];
+    put_le32(&psp_sess[0], 1);
+    put_le32(&psp_sess[4], 120);
+    put_le32(&psp_sess[8], 1700000000U);
+    mock_vfs_write_file(spath, psp_sess, 12);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_STABLE_GEN);
+
+    /* 14. Corrupt sessions.dat while games.dat stays at Gen 1 -> check_psp_additions fails L612 -> TIER2_RESTORE */
+    mock_vfs_write_file(spath, "BAD_SESS", 8);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+
+    /* 15. Empty sessions.dat (0B) with matching backup.manifest & nonzero paired_sessions_crc -> L614 */
+    helper_stage_external_db(db, 1, 1, 0, 0);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+    mock_vfs_write_file(spath, "", 0);
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+
+    /* 16. Corrupt backup.manifest & consolidation.manifest -> exercises manifest fallback branches */
+    char bmpath[256], cmpath[256];
+    snprintf(bmpath, sizeof(bmpath), "%s/backup.manifest", db);
+    snprintf(cmpath, sizeof(cmpath), "%s/consolidation.manifest", db);
+    u8 bad_man[64];
+    memset(bad_man, 0xFF, sizeof(bad_man));
+    mock_vfs_write_file(bmpath, bad_man, sizeof(bad_man));
+    mock_vfs_write_file(cmpath, bad_man, sizeof(bad_man));
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
+
+    /* 17. validate_external_database & calc_file_crc mid-stream read failures (L78, L259-261, L289-291, L349-352, L466-468) */
+    extern void mock_set_fail_read_skip(int skip, int count);
+    for (int rskip = 1; rskip <= 12; rskip++) {
+        helper_stage_external_db(db, 1, 1, 0, 0);
+        mock_set_fail_read_skip(rskip, 1);
+        recovery_manager_check_and_recover(db, jr, &res);
+        mock_set_fail_read_skip(0, 0);
+    }
+}
+
 void run_recovery_manager_tests(void) {
     RUN_TEST(test_recovery_clean_init);
     RUN_TEST(test_recovery_stable_gen_and_regen_manifest);
@@ -703,4 +872,5 @@ void run_recovery_manager_tests(void) {
     RUN_TEST(test_recovery_external_interrupted_after_snapshot_recovers_new_gen);
     RUN_TEST(test_recovery_external_interrupted_before_consolidation_manifest);
     RUN_TEST(test_recovery_external_interrupted_during_consolidation_manifest);
+    RUN_TEST(test_recovery_external_games_dat_error_matrix);
 }

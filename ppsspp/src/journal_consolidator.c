@@ -6,6 +6,7 @@
 
 #include "journal_consolidator.h"
 #include "journal_engine.h"
+#include "clock_provider.h"
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -39,6 +40,33 @@ typedef struct {
     u32 generation_id;       /* reserved[0] */
     u32 paired_sessions_crc; /* reserved[1] */
 } __attribute__((packed, aligned(4))) RawGameHeader;
+
+/*
+ * Resolve session timestamp for consolidation and pending-work detection.
+ * When rec->session_start_ts > 0, return it verbatim to preserve existing identities.
+ * When rec->session_start_ts == 0, rec->wall_year..wall_second (captured at flush time)
+ * provide a local civil approximation converted to Unix UTC (does not recover original
+ * start time if unknown, but avoids the old 31536000/year leap-year bug).
+ */
+static u32 consolidator_resolve_record_ts(const JournalRecordV2 *rec, u32 fallback_if_invalid) {
+    if (!rec) return fallback_if_invalid;
+    if (rec->session_start_ts > 0) return rec->session_start_ts;
+
+    if (rec->wall_year >= 2020) {
+        HostWallTime wt;
+        memset(&wt, 0, sizeof(wt));
+        wt.year = rec->wall_year;
+        wt.month = (rec->wall_month >= 1 && rec->wall_month <= 12) ? rec->wall_month : 1;
+        wt.day = (rec->wall_day >= 1 && rec->wall_day <= 31) ? rec->wall_day : 1;
+        wt.hour = (rec->wall_hour <= 23) ? rec->wall_hour : 0;
+        wt.minute = (rec->wall_minute <= 59) ? rec->wall_minute : 0;
+        wt.second = (rec->wall_second <= 59) ? rec->wall_second : 0;
+        wt.is_valid = 1;
+        u32 utc_ts = clock_provider_wall_to_unix_ts(&wt);
+        if (utc_ts > 0) return utc_ts;
+    }
+    return fallback_if_invalid;
+}
 
 static u32 calculate_generic_checksum(const void *data, size_t len, size_t skip_offset) {
     const u8 *bytes = (const u8 *)data;
@@ -433,9 +461,7 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
                     }
                     current_sess_id = rec.session_id;
                     current_duration = rec.slice_duration_s;
-                    current_ts = (rec.session_start_ts > 0) ? rec.session_start_ts :
-                                 ((rec.wall_year >= 2020) ?
-                                  (u32)((rec.wall_year - 1970) * 31536000ULL + rec.wall_day * 86400ULL) : (u32)time(NULL));
+                    current_ts = consolidator_resolve_record_ts(&rec, (u32)time(NULL));
                 } else {
                     current_duration += rec.slice_duration_s;
                 }
@@ -557,4 +583,185 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
     ctx->games_updated = num_games;
 
     return GDIARY_OK;
+}
+
+int journal_consolidator_has_pending_work(const char *db_dir, const char *journals_dir) {
+    if (!db_dir || !journals_dir) return GDIARY_ERR_INVALID_ARG;
+
+    const char *db = (db_dir[0] != '\0') ? db_dir : "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = (journals_dir[0] != '\0') ? journals_dir : "ms0:/PSP/COMMON/GameDiary/db/journals";
+
+    SceUID dfd = sceIoDopen(jr);
+    if (dfd < 0) {
+        return 0; /* No journals directory -> nothing pending */
+    }
+
+    /* Load existing games.dat strictly read-only */
+    RawGameEntry games[MAX_CONSOLIDATION_GAMES];
+    u32 num_games = 0;
+    char games_path[256];
+    snprintf(games_path, sizeof(games_path), "%s/games.dat", db);
+    SceUID gfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
+    if (gfd >= 0) {
+        RawGameHeader ghdr;
+        if (sceIoRead(gfd, &ghdr, sizeof(RawGameHeader)) == sizeof(RawGameHeader) &&
+            ghdr.magic == 0x444D4147) {
+            int n = sceIoRead(gfd, games, sizeof(games));
+            if (n > 0) {
+                num_games = (u32)(n / sizeof(RawGameEntry));
+            }
+        }
+        sceIoClose(gfd);
+    }
+
+    /* Load existing sessions.dat strictly read-only */
+    RawSessionEntry *sessions = NULL;
+    u32 num_sessions = 0;
+    char sessions_path[256];
+    snprintf(sessions_path, sizeof(sessions_path), "%s/sessions.dat", db);
+    SceUID sfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
+    if (sfd >= 0) {
+        SceOff ssz = sceIoLseek(sfd, 0, PSP_SEEK_END);
+        if (ssz > 0 && (ssz % (SceOff)sizeof(RawSessionEntry)) == 0) {
+            sessions = (RawSessionEntry *)malloc((size_t)ssz);
+            if (sessions) {
+                sceIoLseek(sfd, 0, PSP_SEEK_SET);
+                int srd = sceIoRead(sfd, sessions, (SceSize)ssz);
+                if (srd == (int)ssz) {
+                    num_sessions = (u32)(ssz / sizeof(RawSessionEntry));
+                }
+            }
+        }
+        sceIoClose(sfd);
+    }
+
+    int pending = 0;
+    SceIoDirent dent;
+    memset(&dent, 0, sizeof(dent));
+    while (!pending && sceIoDread(dfd, &dent) > 0) {
+        if (strncmp(dent.d_name, "jrn_", 4) != 0) {
+            memset(&dent, 0, sizeof(dent));
+            continue;
+        }
+
+        char jpath[512];
+        snprintf(jpath, sizeof(jpath), "%s/%s", jr, dent.d_name);
+        SceUID jfd = sceIoOpen(jpath, PSP_O_RDONLY, 0777);
+        if (jfd < 0) {
+            memset(&dent, 0, sizeof(dent));
+            continue;
+        }
+
+        SceOff jsz = sceIoLseek(jfd, 0, PSP_SEEK_END);
+        if (jsz <= 0) {
+            sceIoClose(jfd);
+            memset(&dent, 0, sizeof(dent));
+            continue;
+        }
+
+        /* Partial trailing bytes -> needs tail repair */
+        if ((jsz % 64) != 0) {
+            sceIoClose(jfd);
+            pending = 1;
+            break;
+        }
+
+        char disc_id[16];
+        memset(disc_id, 0, sizeof(disc_id));
+        const char *p = dent.d_name + 4;
+        const char *dot = strstr(p, ".dat");
+        size_t id_len = dot ? (size_t)(dot - p) : strlen(p);
+        if (id_len >= sizeof(disc_id)) id_len = sizeof(disc_id) - 1;
+        memcpy(disc_id, p, id_len);
+        disc_id[id_len] = '\0';
+
+        u32 game_uid = 0;
+        int found_game = 0;
+        for (u32 i = 0; i < num_games; i++) {
+            if (strcmp(games[i].game_id, disc_id) == 0) {
+                found_game = 1;
+                game_uid = games[i].uid;
+                break;
+            }
+        }
+
+        sceIoLseek(jfd, 0, PSP_SEEK_SET);
+        u64 total_records = (u64)(jsz / 64);
+        u64 valid_records = 0;
+        u64 current_sess_id = 0;
+        u32 current_duration = 0;
+        u32 current_ts = 0;
+
+        u8 raw[64];
+        for (u64 r = 0; r < total_records; r++) {
+            if (sceIoRead(jfd, raw, 64) != 64) break;
+            JournalRecordV2 rec;
+            if (journal_record_v2_unpack(raw, &rec) != GDIARY_OK) {
+                /* Corrupt tail record -> needs repair & consolidation */
+                pending = 1;
+                break;
+            }
+            valid_records++;
+
+            if (!found_game) {
+                pending = 1;
+                break;
+            }
+
+            if (current_sess_id != rec.session_id) {
+                if (current_sess_id != 0 && current_duration > 0) {
+                    int sess_ok = 0;
+                    for (u32 s = 0; s < num_sessions; s++) {
+                        if (sessions && sessions[s].game_uid == game_uid &&
+                            sessions[s].timestamp == current_ts) {
+                            if (current_duration <= sessions[s].duration) {
+                                sess_ok = 1;
+                            }
+                            break;
+                        }
+                    }
+                    if (!sess_ok) {
+                        pending = 1;
+                        break;
+                    }
+                }
+                current_sess_id = rec.session_id;
+                current_duration = rec.slice_duration_s;
+                current_ts = consolidator_resolve_record_ts(&rec, 0U);
+            } else {
+                current_duration += rec.slice_duration_s;
+            }
+        }
+
+        if (!pending && current_sess_id != 0 && current_duration > 0) {
+            if (!found_game) {
+                pending = 1;
+            } else {
+                int sess_ok = 0;
+                for (u32 s = 0; s < num_sessions; s++) {
+                    if (sessions && sessions[s].game_uid == game_uid &&
+                        sessions[s].timestamp == current_ts) {
+                        if (current_duration <= sessions[s].duration) {
+                            sess_ok = 1;
+                        }
+                        break;
+                    }
+                }
+                if (!sess_ok) {
+                    pending = 1;
+                }
+            }
+        }
+
+        if (!pending && valid_records != total_records) {
+            pending = 1;
+        }
+
+        sceIoClose(jfd);
+        memset(&dent, 0, sizeof(dent));
+    }
+
+    sceIoDclose(dfd);
+    if (sessions) free(sessions);
+    return pending;
 }

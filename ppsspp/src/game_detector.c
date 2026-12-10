@@ -642,3 +642,91 @@ int game_detector_identify_from_file(const char *sfo_path, DetectedGameInfo *out
     }
     return res;
 }
+
+int game_detector_poll_runtime_change(const DetectedGameInfo *current_info,
+                                      GameProbeFingerprint *fp,
+                                      DetectedGameInfo *out_new_info) {
+    if (!fp || !out_new_info) return GDIARY_ERR_INVALID_ARG;
+    memset(out_new_info, 0, sizeof(DetectedGameInfo));
+
+    /* 1. Fast path: check UMD/ISO PARAM.SFO */
+    SceUID fd = sceIoOpen("disc0:/PSP_GAME/PARAM.SFO", PSP_O_RDONLY, 0777);
+    if (fd >= 0) {
+        u8 sfo_buf[4096];
+        int bytes_read = sceIoRead(fd, sfo_buf, sizeof(sfo_buf));
+        sceIoClose(fd);
+
+        if (bytes_read < 20) {
+            return GDIARY_ERR_CORRUPT;
+        }
+
+        u32 crc = crc32_le(0, sfo_buf, (size_t)bytes_read);
+        if (fp->initialized && fp->disc0_present && crc == fp->sfo_crc32 &&
+            current_info && current_info->is_identified && !current_info->is_homebrew) {
+            return 0; /* Unchanged */
+        }
+
+        int res = game_detector_identify_from_memory(sfo_buf, (size_t)bytes_read, out_new_info);
+        if (res != GDIARY_OK || !out_new_info->is_identified) {
+            return (res != GDIARY_OK) ? res : GDIARY_ERR_NOT_FOUND;
+        }
+        out_new_info->is_homebrew = 0;
+
+        if (!fp->initialized && current_info && current_info->is_identified &&
+            strcmp(out_new_info->game_id, current_info->game_id) == 0) {
+            fp->initialized = 1;
+            fp->disc0_present = 1;
+            fp->sfo_crc32 = crc;
+            fp->has_module = 0;
+            return 0;
+        }
+
+        if (current_info && current_info->is_identified &&
+            strcmp(out_new_info->game_id, current_info->game_id) == 0) {
+            fp->initialized = 1;
+            fp->disc0_present = 1;
+            fp->sfo_crc32 = crc;
+            return 0;
+        }
+
+        return 1; /* Valid new UMD/ISO candidate */
+    }
+
+    /* 2. Homebrew path: monitor active module in RAM before any directory scan */
+    char mod_name[32];
+    memset(mod_name, 0, sizeof(mod_name));
+    u32 text_addr = 0;
+    u32 text_size = 0;
+    int has_mod = (game_detector_get_active_module(mod_name, sizeof(mod_name), &text_addr, &text_size) == GDIARY_OK);
+
+    if (!has_mod || strcmp(mod_name, "GameDiaryPPSSPP") == 0 || strcmp(mod_name, "GameDiary") == 0) {
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    if (fp->initialized && !fp->disc0_present && fp->has_module &&
+        strcmp(fp->module_name, mod_name) == 0 &&
+        fp->text_addr == text_addr && fp->text_size == text_size &&
+        current_info && current_info->is_identified) {
+        return 0; /* Module unchanged in RAM: skip PBP directory scan */
+    }
+
+    int pbp_res = game_detector_probe_active_pbp(out_new_info);
+    if (pbp_res != GDIARY_OK || out_new_info->is_ambiguous || !out_new_info->is_identified) {
+        return GDIARY_ERR_NOT_FOUND;
+    }
+
+    if (current_info && current_info->is_identified &&
+        strcmp(out_new_info->game_id, current_info->game_id) == 0) {
+        fp->initialized = 1;
+        fp->disc0_present = 0;
+        fp->sfo_crc32 = 0;
+        fp->has_module = 1;
+        strncpy(fp->module_name, mod_name, sizeof(fp->module_name) - 1);
+        fp->module_name[sizeof(fp->module_name) - 1] = '\0';
+        fp->text_addr = text_addr;
+        fp->text_size = text_size;
+        return 0;
+    }
+
+    return 1; /* Valid new Homebrew candidate */
+}

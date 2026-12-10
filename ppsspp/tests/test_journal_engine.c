@@ -155,6 +155,23 @@ TEST_CASE(test_journal_engine_error_paths) {
     ASSERT_EQ(journal_engine_truncate_to_record_count(&engine, 1), GDIARY_OK);
 
     journal_engine_close(&engine);
+
+    /* Reopen and lseek failure inside journal_engine_scan_and_recover_tail */
+    const char *reopen_j = "ms0:/reopen_err.dat";
+    ASSERT_EQ(journal_engine_open(&engine, reopen_j), GDIARY_OK);
+    mock_set_fail_lseek(2);
+    ASSERT_EQ(journal_engine_scan_and_recover_tail(&engine), GDIARY_ERR_IO);
+    mock_set_fail_open_skip(0, 1);
+    mock_set_fail_lseek(1);
+    ASSERT_EQ(journal_engine_scan_and_recover_tail(&engine), GDIARY_ERR_IO);
+    journal_engine_close(&engine);
+
+    /* Scan when fd < 0 and reopen fails (L95-96) */
+    engine.is_open = 1;
+    engine.fd = -1;
+    mock_set_fail_open(1);
+    ASSERT_EQ(journal_engine_scan_and_recover_tail(&engine), GDIARY_ERR_IO);
+    engine.is_open = 0;
 }
 
 void run_journal_engine_tests(void) {

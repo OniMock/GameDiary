@@ -7,7 +7,10 @@
 #include "test_harness.h"
 #include "journal_consolidator.h"
 #include "journal_engine.h"
+#include "recovery_manager.h"
+#include "tracker_core.h"
 #include "mock_pspkernel.h"
+#include "journal_serialization.h"
 
 TEST_CASE(test_consolidator_init_and_space) {
     mock_vfs_reset();
@@ -355,10 +358,347 @@ TEST_CASE(test_consolidator_scenario_b_distinct_sessions_less_than_60s) {
     ASSERT_EQ(ts2, 1700000010);
 }
 
+static void write_jrn_record(const char *path, u64 seq, u64 sid, u32 dur, u32 sstart) {
+    JournalRecordV2 rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.seq_num = seq;
+    rec.session_id = sid;
+    rec.slice_duration_s = dur;
+    rec.session_duration_s = dur;
+    rec.session_start_ts = sstart;
+    rec.wall_year = 2026; rec.wall_month = 11; rec.wall_day = 26;
+    rec.wall_status = 0x01;
+    rec.flags = JRNL_FLAG_NOMINAL;
+    u8 raw[64];
+    journal_record_v2_pack(&rec, raw);
+
+    SceUID fd = sceIoOpen(path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(sceIoWrite(fd, raw, 64), 64);
+    sceIoClose(fd);
+}
+
+TEST_CASE(test_b3_has_pending_work_read_only_and_boot_recovery) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+    sceIoMkdir("ms0:/PSP", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON/GameDiary", 0777);
+    sceIoMkdir(db, 0777);
+    sceIoMkdir(jr, 0777);
+
+    /* T-B3-01/02/08: Clean init stays gen=1 (no spurious gen=1->2 bump) */
+    RecoveryResult rr;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &rr), GDIARY_OK);
+    ASSERT_EQ(rr.status, RECOVERY_CLEAN_INIT);
+    ASSERT_EQ(rr.generation_id, 1U);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+
+    /* 2nd recovery call in same state stays STABLE_GEN gen=1 */
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &rr), GDIARY_OK);
+    ASSERT_EQ(rr.status, RECOVERY_STABLE_GEN);
+    ASSERT_EQ(rr.generation_id, 1U);
+
+    /* Simulate crash with pending 30s slice (<60s) + partial torn 16 bytes on tail (T-B3-04) */
+    char jpath_a[256];
+    snprintf(jpath_a, sizeof(jpath_a), "%s/jrn_ULUS10160.dat", jr);
+    write_jrn_record(jpath_a, 1, 1, 30, 1700000100);
+    SceUID tfd = sceIoOpen(jpath_a, PSP_O_WRONLY | PSP_O_APPEND, 0777);
+    ASSERT_TRUE(tfd >= 0);
+    u8 torn[16] = {0xAA};
+    sceIoWrite(tfd, torn, 16);
+    sceIoClose(tfd);
+    size_t sz_before = mock_vfs_get_file_size(jpath_a);
+    ASSERT_EQ(sz_before, 80U);
+
+    /* has_pending_work() MUST return 1 WITHOUT modifying/truncating jrn_ULUS10160.dat! */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+    ASSERT_EQ(mock_vfs_get_file_size(jpath_a), 80U);
+
+    /* Autonomous tracker_core_init() consolidates pending 30s and repairs torn tail */
+    TrackerCore core;
+    ASSERT_EQ(tracker_core_init(&core, db, jr), GDIARY_OK);
+    ASSERT_EQ(mock_vfs_get_file_size(jpath_a), 64U); /* Tail repaired */
+
+    char spath[256];
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 12U); /* 30s short session consolidated! */
+
+    /* T-B3-03/11/14: 2nd boot without new records has_pending_work==0 & no duplication */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+    TrackerCore core2;
+    ASSERT_EQ(tracker_core_init_ex(&core2, db, jr, 1), GDIARY_OK);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 12U);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+}
+
+TEST_CASE(test_b3_multi_game_aba_corrupt_tail_and_storage_fail) {
+    mock_vfs_reset();
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+    sceIoMkdir("ms0:/PSP", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON/GameDiary", 0777);
+    sceIoMkdir(db, 0777);
+    sceIoMkdir(jr, 0777);
+
+    RecoveryResult rr;
+    ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &rr), GDIARY_OK);
+
+    /* T-B3-05/06/07/09/12/13: Game A (sid=1, 2x30s + bad CRC tail) + Game B (sid=2, 30s) + Game A (sid=3, 30s) */
+    char jpath_a[256], jpath_b[256];
+    snprintf(jpath_a, sizeof(jpath_a), "%s/jrn_ULUS10160.dat", jr);
+    snprintf(jpath_b, sizeof(jpath_b), "%s/jrn_ULUS10235.dat", jr);
+    write_jrn_record(jpath_a, 1, 1, 30, 1700001000);
+    write_jrn_record(jpath_a, 2, 1, 30, 1700001000);
+    write_jrn_record(jpath_a, 3, 3, 30, 1700002000);
+    /* Append 64B corrupt CRC record at end of A */
+    u8 bad_rec[64];
+    memset(bad_rec, 0x55, 64);
+    SceUID bfd = sceIoOpen(jpath_a, PSP_O_WRONLY | PSP_O_APPEND, 0777);
+    ASSERT_TRUE(bfd >= 0);
+    sceIoWrite(bfd, bad_rec, 64);
+    sceIoClose(bfd);
+
+    write_jrn_record(jpath_b, 1, 2, 30, 1700001500);
+
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+
+    /* T-B3-10 / Storage fail during recovery: fails safely, pending remains 1 */
+    ConsolidatorContext cctx;
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    mock_set_fail_open(1);
+    ASSERT_TRUE(journal_consolidator_run(&cctx) != GDIARY_OK);
+    mock_set_fail_open(0);
+
+    /* Now recover cleanly via tracker_core_init() */
+    TrackerCore core;
+    ASSERT_EQ(tracker_core_init(&core, db, jr), GDIARY_OK);
+
+    char spath[256];
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    /* 3 distinct sessions (A1=60s, A2=30s, B1=30s) => 36 bytes */
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 36U);
+    ASSERT_EQ(mock_vfs_get_file_size(jpath_a), 192U); /* Bad CRC tail truncated */
+
+    /* Idempotency on repeat */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&cctx), GDIARY_OK);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 36U);
+}
+
+TEST_CASE(test_b5_consolidator_fallback_and_multi_day_idempotency) {
+    mock_vfs_reset();
+    mock_set_tz_offset_s(-3 * 3600);
+    const char *db = "ms0:/PSP/COMMON/GameDiary/db";
+    const char *jr = "ms0:/PSP/COMMON/GameDiary/db/journals";
+    sceIoMkdir("ms0:/PSP", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON", 0777);
+    sceIoMkdir("ms0:/PSP/COMMON/GameDiary", 0777);
+    sceIoMkdir(db, 0777);
+    sceIoMkdir(jr, 0777);
+
+    char jpath[256];
+    snprintf(jpath, sizeof(jpath), "%s/jrn_ULUS10160.dat", jr);
+
+    /* Record 1: session_start_ts == 0, wall_year=2026, wall_month=11, wall_day=26, 12:00:00 local (15:00:00 UTC) */
+    JournalRecordV2 rec1;
+    memset(&rec1, 0, sizeof(rec1));
+    rec1.seq_num = 1;
+    rec1.session_id = 1;
+    rec1.wall_year = 2026;
+    rec1.wall_month = 11;
+    rec1.wall_day = 26;
+    rec1.wall_hour = 12;
+    rec1.wall_minute = 0;
+    rec1.wall_second = 0;
+    rec1.wall_status = 1;
+    rec1.slice_duration_s = 30;
+    rec1.session_duration_s = 30;
+    rec1.session_start_ts = 0;
+    rec1.flags = JRNL_FLAG_NOMINAL;
+    u8 raw[64];
+    journal_record_v2_pack(&rec1, raw);
+    SceUID fd = sceIoOpen(jpath, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_APPEND, 0777);
+    ASSERT_TRUE(fd >= 0);
+    ASSERT_EQ(sceIoWrite(fd, raw, 64), 64);
+    sceIoClose(fd);
+
+    /* Record 2: same game on next day with explicit session_start_ts */
+    u32 day2_ts = (u32)(clock_provider_civil_to_epoch_us(2026, 11, 27, 15, 0, 0, 0) / 1000000ULL);
+    write_jrn_record(jpath, 2, 2, 45, day2_ts);
+
+    /* Pending work detected before consolidation */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+
+    ConsolidatorContext cctx;
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&cctx), GDIARY_OK);
+
+    /* Must have 2 sessions (24 bytes), and fallback timestamp must be exact Unix UTC 2026-11-26 15:00:00 */
+    char spath[256];
+    snprintf(spath, sizeof(spath), "%s/sessions.dat", db);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 24U);
+    u8 sbuf[24];
+    size_t sout = 0;
+    ASSERT_EQ(mock_vfs_read_file(spath, sbuf, sizeof(sbuf), &sout), 0);
+    u32 ts1 = get_le32(&sbuf[8]);
+    u32 ts2 = get_le32(&sbuf[20]);
+    u32 expected_ts1 = (u32)(clock_provider_civil_to_epoch_us(2026, 11, 26, 15, 0, 0, 0) / 1000000ULL);
+    ASSERT_EQ(ts1, expected_ts1);
+    ASSERT_EQ(ts2, day2_ts);
+
+    /* Multi-boot idempotency: has_pending_work == 0 and re-run keeps 24 bytes without duplication */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&cctx), GDIARY_OK);
+    ASSERT_EQ(mock_vfs_get_file_size(spath), 24U);
+
+    mock_set_tz_offset_s(0);
+}
+
+TEST_CASE(test_consolidator_pending_work_edge_cases) {
+    mock_vfs_reset();
+    const char *db = "ms0:/db_pend";
+    const char *jr = "ms0:/db_pend/journals";
+
+    /* 1. Missing journals directory -> has_pending_work == 0 */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+
+    /* 2. Empty/non-journal files ignored -> has_pending_work == 0 */
+    sceIoMkdir("ms0:/db_pend", 0777);
+    sceIoMkdir(jr, 0777);
+    mock_vfs_write_file("ms0:/db_pend/journals/readme.txt", "hi", 2);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+
+    /* 3. Valid pending .jrn file -> has_pending_work == 1 */
+    JournalEngine eng;
+    ASSERT_EQ(journal_engine_open(&eng, "ms0:/db_pend/journals/jrn_100.dat"), GDIARY_OK);
+    JournalRecordV2 rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.seq_num = 1;
+    rec.session_id = 100ULL;
+    rec.session_start_ts = 1700000000;
+    rec.slice_duration_s = 30;
+    rec.session_duration_s = 30;
+    rec.flags = JRNL_FLAG_NOMINAL;
+    rec.wall_year = 2026;
+    rec.wall_month = 11;
+    rec.wall_day = 20;
+    rec.wall_status = 0x01;
+    ASSERT_EQ(journal_engine_append(&eng, &rec), GDIARY_OK);
+    journal_engine_close(&eng);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+
+    /* 4. Multi-session pending check + corrupt tail record in has_pending_work */
+    rec.seq_num = 2;
+    rec.session_id = 101ULL;
+    ASSERT_EQ(journal_engine_open(&eng, "ms0:/db_pend/journals/jrn_100.dat"), GDIARY_OK);
+    ASSERT_EQ(journal_engine_append(&eng, &rec), GDIARY_OK);
+    journal_engine_close(&eng);
+    /* Stage games.dat directly via VFS (without mutating global storage_init state) so found_game == 1 is reached */
+    u8 gbuf[32 + 96 + 32];
+    memset(gbuf, 0, sizeof(gbuf));
+    put_le32(&gbuf[0], 0x4D414747); /* 'GGAM' */
+    put_le32(&gbuf[4], 3);          /* version */
+    put_le32(&gbuf[8], 1);          /* num_entries */
+    put_le32(&gbuf[12], 2);         /* next_uid */
+    put_le32(&gbuf[16], 0x4D414747);
+    put_le32(&gbuf[32], 1);         /* GameEntry.uid = 1 */
+    memcpy(&gbuf[32 + 4], "100", 4);
+    memcpy(&gbuf[32 + 96], &gbuf[0], 32);
+    mock_vfs_write_file("ms0:/db_pend/games.dat", gbuf, sizeof(gbuf));
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+
+    /* Consolidate clean journal into missing sessions.dat -> exercises append_or_update_session fallback (L247-253) */
+    sceIoRemove("ms0:/db_pend/sessions.dat");
+    ConsolidatorContext cctx;
+    ASSERT_EQ(journal_consolidator_init(&cctx, db, jr), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&cctx), GDIARY_OK);
+
+    /* Recreate valid pending journal, append 64 corrupt bytes -> has_pending_work detects corrupt tail (L701) */
+    ASSERT_EQ(journal_engine_open(&eng, "ms0:/db_pend/journals/jrn_100.dat"), GDIARY_OK);
+    rec.seq_num = 3;
+    rec.session_id = 102ULL;
+    ASSERT_EQ(journal_engine_append(&eng, &rec), GDIARY_OK);
+    journal_engine_close(&eng);
+    u8 bad64[64];
+    memset(bad64, 0xCC, sizeof(bad64));
+    SceUID jfd = sceIoOpen("ms0:/db_pend/journals/jrn_100.dat", PSP_O_WRONLY | PSP_O_APPEND, 0777);
+    sceIoWrite(jfd, bad64, sizeof(bad64));
+    sceIoClose(jfd);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 1);
+
+    /* dopen failure -> L596, and journal open failure -> L651-652 */
+    mock_set_fail_dopen(1);
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+    mock_set_fail_dopen(0);
+
+    mock_set_fail_open(10); /* fail games.dat / journal opens -> L651-652 */
+    ASSERT_EQ(journal_consolidator_has_pending_work(db, jr), 0);
+    mock_set_fail_open(0);
+
+    /* 5. Single-session clean pending work check without games.dat -> L738 (!found_game) */
+    mock_vfs_reset();
+    sceIoMkdir("ms0:/db_p5/journals", 0777);
+    JournalEngine j5;
+    ASSERT_EQ(journal_engine_open(&j5, "ms0:/db_p5/journals/jrn_100.dat"), GDIARY_OK);
+    rec.seq_num = 1; rec.session_id = 1ULL; rec.session_start_ts = 1700000000;
+    ASSERT_EQ(journal_engine_append(&j5, &rec), GDIARY_OK);
+    journal_engine_close(&j5);
+    ASSERT_EQ(journal_consolidator_has_pending_work("ms0:/db_p5", "ms0:/db_p5/journals"), 1);
+
+    /* 5b. Fail PSP_O_RDWR on sessions.tmp in append_or_update_session -> L247-253 (skip 4 opens) */
+    ConsolidatorContext c5;
+    ASSERT_EQ(journal_consolidator_init(&c5, "ms0:/db_p5", "ms0:/db_p5/journals"), GDIARY_OK);
+    mock_set_fail_open_skip(4, 1);
+    ASSERT_EQ(journal_consolidator_run(&c5), GDIARY_OK);
+    mock_set_fail_open_skip(0, 0);
+
+    /* 6. Real games.dat via consolidator_run + single new session -> L751,
+     *    then multi-session -> L724-725, then corrupt tail after matching session -> L757 */
+    mock_vfs_reset();
+    sceIoMkdir("ms0:/db_p6/journals", 0777);
+    JournalEngine j6;
+    ASSERT_EQ(journal_engine_open(&j6, "ms0:/db_p6/journals/jrn_ULUS10160.dat"), GDIARY_OK);
+    rec.seq_num = 1; rec.session_id = 1ULL; rec.session_start_ts = 1700000000;
+    ASSERT_EQ(journal_engine_append(&j6, &rec), GDIARY_OK);
+    journal_engine_close(&j6);
+    ConsolidatorContext c6;
+    ASSERT_EQ(journal_consolidator_init(&c6, "ms0:/db_p6", "ms0:/db_p6/journals"), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&c6), GDIARY_OK);
+    /* Corrupt tail only with matching session -> L757 */
+    SceUID j6fd = sceIoOpen("ms0:/db_p6/journals/jrn_ULUS10160.dat", PSP_O_WRONLY | PSP_O_APPEND, 0777);
+    sceIoWrite(j6fd, bad64, sizeof(bad64));
+    sceIoClose(j6fd);
+    ASSERT_EQ(journal_consolidator_has_pending_work("ms0:/db_p6", "ms0:/db_p6/journals"), 1);
+
+    /* Single new session not in sessions.dat -> L751 */
+    mock_vfs_reset();
+    sceIoMkdir("ms0:/db_p7/journals", 0777);
+    ASSERT_EQ(journal_engine_open(&j6, "ms0:/db_p7/journals/jrn_ULUS10160.dat"), GDIARY_OK);
+    rec.seq_num = 1; rec.session_id = 1ULL; rec.session_start_ts = 1700000000;
+    ASSERT_EQ(journal_engine_append(&j6, &rec), GDIARY_OK);
+    journal_engine_close(&j6);
+    ASSERT_EQ(journal_consolidator_init(&c6, "ms0:/db_p7", "ms0:/db_p7/journals"), GDIARY_OK);
+    ASSERT_EQ(journal_consolidator_run(&c6), GDIARY_OK);
+    ASSERT_EQ(journal_engine_open(&j6, "ms0:/db_p7/journals/jrn_ULUS10160.dat"), GDIARY_OK);
+    rec.seq_num = 2; rec.session_id = 2ULL; rec.session_start_ts = 1700001000;
+    ASSERT_EQ(journal_engine_append(&j6, &rec), GDIARY_OK);
+    journal_engine_close(&j6);
+    ASSERT_EQ(journal_consolidator_has_pending_work("ms0:/db_p7", "ms0:/db_p7/journals"), 1);
+}
+
 void run_journal_consolidator_tests(void) {
     RUN_TEST(test_consolidator_init_and_space);
     RUN_TEST(test_consolidator_psp_additions);
     RUN_TEST(test_consolidator_run_flow);
     RUN_TEST(test_consolidator_deduplication_and_update);
     RUN_TEST(test_consolidator_scenario_b_distinct_sessions_less_than_60s);
+    RUN_TEST(test_b3_has_pending_work_read_only_and_boot_recovery);
+    RUN_TEST(test_b3_multi_game_aba_corrupt_tail_and_storage_fail);
+    RUN_TEST(test_b5_consolidator_fallback_and_multi_day_idempotency);
+    RUN_TEST(test_consolidator_pending_work_edge_cases);
 }

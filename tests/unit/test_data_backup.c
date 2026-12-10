@@ -149,10 +149,71 @@ static void test_backup_create_json_string(void) {
     data_free();
 }
 
+static void test_backup_import_preserves_session_counter_and_history(void) {
+    setup_database();
+
+    /* Stage session_counter.dat with known sequence 42 (32 bytes) */
+    char counter_path[256];
+    snprintf(counter_path, sizeof(counter_path), "%s/db/session_counter.dat", k_base_dir);
+    u8 counter_before[32];
+    memset(counter_before, 0, sizeof(counter_before));
+    counter_before[0] = 0x53; /* 'S' */
+    counter_before[1] = 0x43; /* 'C' */
+    counter_before[2] = 0x4E; /* 'N' */
+    counter_before[3] = 0x54; /* 'T' */
+    counter_before[4] = 1;    /* version 1 */
+    counter_before[8] = 42;   /* global_session_seq = 42 */
+    mock_vfs_map_file(counter_path, counter_before, sizeof(counter_before));
+
+    /* Stage legacy backup.json with 2 games and 3 sessions */
+    const char *legacy_json =
+        "{"
+        "  \"games\": ["
+        "    {\"game_id\": \"ULUS-10041\", \"name\": \"GTA LCS\", \"apitype\": \"0x120\", \"category\": 0},"
+        "    {\"game_id\": \"SLUS-01042\", \"name\": \"Silent Hill\", \"apitype\": \"0x144\", \"category\": 1}"
+        "  ],"
+        "  \"sessions\": ["
+        "    {\"game_id\": \"ULUS-10041\", \"duration\": 1200, \"timestamp\": 1700000100},"
+        "    {\"game_id\": \"ULUS-10041\", \"duration\": 2400, \"timestamp\": 1700005000},"
+        "    {\"game_id\": \"SLUS-01042\", \"duration\": 1800, \"timestamp\": 1700010000}"
+        "  ]"
+        "}";
+    char json_path[256];
+    snprintf(json_path, sizeof(json_path), "%s%s", k_base_dir, BACKUP_JSON_FILENAME);
+    mock_vfs_map_file(json_path, legacy_json, strlen(legacy_json));
+
+    ASSERT_EQ(data_backup_import(), 0);
+    ASSERT_EQ(data_load_all(), 0);
+
+    ASSERT_EQ(data_get_game_count(), 2U);
+    ASSERT_EQ(data_get_session_count(), 3U);
+
+    GameStats *g = data_get_games();
+    ASSERT_STR_EQ(g[0].entry.game_id, "ULUS-10041");
+    ASSERT_STR_EQ(g[1].entry.game_id, "SLUS-01042");
+
+    SessionEntry *s = data_get_sessions();
+    ASSERT_EQ(s[0].duration, 1200U);
+    ASSERT_EQ(s[0].timestamp, 1700000100U);
+    ASSERT_EQ(s[1].duration, 2400U);
+    ASSERT_EQ(s[1].timestamp, 1700005000U);
+    ASSERT_EQ(s[2].duration, 1800U);
+    ASSERT_EQ(s[2].timestamp, 1700010000U);
+
+    /* Verify session_counter.dat was NOT modified or overwritten */
+    u8 counter_after[32];
+    size_t rd = mock_vfs_read_file(counter_path, counter_after, sizeof(counter_after));
+    ASSERT_EQ(rd, 32U);
+    ASSERT_EQ(memcmp(counter_before, counter_after, 32), 0);
+
+    data_free();
+}
+
 void run_test_data_backup(void) {
     TEST_SUITE_BEGIN("Data Backup (Export/Import) Module");
     TEST_RUN(test_backup_export_import_roundtrip);
     TEST_RUN(test_backup_import_errors);
     TEST_RUN(test_backup_create_json_string);
+    TEST_RUN(test_backup_import_preserves_session_counter_and_history);
     TEST_SUITE_END();
 }

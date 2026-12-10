@@ -29,6 +29,11 @@ int  journal_consolidator_init(ConsolidatorContext *ctx, const char *db_dir, con
 /* Verify ENOSPC before starting consolidation */
 int  journal_consolidator_check_space(const ConsolidatorContext *ctx);
 
+/* Read-only inspection: returns 1 if any valid journal has unconsolidated sessions
+ * or needs torn-tail repair, 0 if up-to-date, or <0 on invalid args/I/O error.
+ * Never modifies any file on disk. */
+int  journal_consolidator_has_pending_work(const char *db_dir, const char *journals_dir);
+
 /* Execute generation consolidation of all journals into games.dat and sessions.dat */
 int  journal_consolidator_run(ConsolidatorContext *ctx);
 

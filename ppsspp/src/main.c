@@ -9,6 +9,8 @@
 #include <pspthreadman.h>
 #include <pspiofilemgr.h>
 #include <pspkerror.h>
+#include <pspdisplay.h>
+#include <pspctrl.h>
 #else
 #include "mock_pspkernel.h"
 #ifndef PSP_MODULE_INFO
@@ -28,9 +30,17 @@
 #include "game_detector.h"
 #include "ppsspp_emu_api.h"
 #include "tracker_core.h"
+#include "tracker_db.h"
 #include "plugin_config.h"
 #include "recovery_manager.h"
 #include "journal_consolidator.h"
+#include "input_combo.h"
+#include "osd_notification.h"
+#include "real_clock.h"
+#ifdef B7_HOMOLOG_HARNESS
+#include "b7_homolog.h"
+#endif
+#include "common/utils.h"
 
 // PSP Module Info: Name, Attributes (0 = User Mode), Major Version, Minor Version
 PSP_MODULE_INFO("GameDiaryPPSSPP", 0, 1, 0);
@@ -42,6 +52,394 @@ static SceUID g_evid = -1;
 static volatile int g_running = 1;
 static volatile int g_shutdown_status = GDIARY_OK;
 static TrackerCore g_tracker;
+static RealClockContext s_real_clock;
+
+typedef enum {
+    TRACKER_RUN_STATE_ACTIVE        = 0, /* Nominal tracking in progress */
+    TRACKER_RUN_STATE_DORMANT       = 1, /* Game in blocklist: zero journal I/O */
+    TRACKER_RUN_STATE_SAFE_DORMANT  = 2, /* Error/corruption: defensive dormancy */
+    TRACKER_RUN_STATE_STORAGE_ERROR = 3  /* Double fault: dirty compensation pending */
+} TrackerRuntimeState;
+
+typedef enum {
+    TRACKER_ERR_CAUSE_NONE            = 0,
+    TRACKER_ERR_CAUSE_STORAGE_CORRUPT = 1,
+    TRACKER_ERR_CAUSE_STORAGE_IO      = 2,
+    TRACKER_ERR_CAUSE_ATTACH_FAILED   = 3
+} TrackerErrorCause;
+
+static TrackerRuntimeState s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+static TrackerErrorCause s_error_cause = TRACKER_ERR_CAUSE_NONE;
+static int s_dirty_compensation_needed = 0;
+static int s_boot_osd_pending = 0;
+static int s_load_state_osd_pending = 0;
+
+static const char *get_error_osd_text(void) {
+    switch (s_error_cause) {
+        case TRACKER_ERR_CAUSE_STORAGE_CORRUPT:
+            return "GameDiary - Storage Corrupt";
+        case TRACKER_ERR_CAUSE_ATTACH_FAILED:
+            return "GameDiary - Attach Failed";
+        case TRACKER_ERR_CAUSE_STORAGE_IO:
+        default:
+            return "GameDiary - Storage Error";
+    }
+}
+
+typedef struct {
+    GameProbeFingerprint fingerprint;
+    DetectedGameInfo     candidate;
+    int                  candidate_hits;
+} GameSwitchMonitor;
+
+static GameSwitchMonitor s_switch_monitor;
+
+static void tracker_log(const char *msg);
+
+static void notify_effective_tracker_state(const char *source) {
+    if (s_runtime_state == TRACKER_RUN_STATE_ACTIVE && g_tracker.is_game_active && !g_tracker.is_paused) {
+        osd_notification_show("GameDiary Tracker ON", 1);
+        char nmsg[128];
+        snprintf(nmsg, sizeof(nmsg), "[GameDiaryPPSSPP] Auto OSD (%s): Tracker ON\n", source ? source : "event");
+        tracker_log(nmsg);
+    } else if (s_runtime_state == TRACKER_RUN_STATE_DORMANT) {
+        osd_notification_show("GameDiary Tracker OFF", 0);
+        char nmsg[128];
+        snprintf(nmsg, sizeof(nmsg), "[GameDiaryPPSSPP] Auto OSD (%s): Tracker OFF\n", source ? source : "event");
+        tracker_log(nmsg);
+    } else if (s_runtime_state == TRACKER_RUN_STATE_SAFE_DORMANT ||
+               s_runtime_state == TRACKER_RUN_STATE_STORAGE_ERROR) {
+        const char *err_msg = get_error_osd_text();
+        osd_notification_show(err_msg, 0);
+        char nmsg[160];
+        snprintf(nmsg, sizeof(nmsg),
+                 "[GameDiaryPPSSPP] Auto OSD (%s): %s (state=%d)\n",
+                 source ? source : "event", err_msg, (int)s_runtime_state);
+        tracker_log(nmsg);
+    } else {
+        /* Unattached active fallback: never present false ON or ambiguous normal OFF */
+        char nmsg[160];
+        snprintf(nmsg, sizeof(nmsg),
+                 "[GameDiaryPPSSPP] Auto OSD (%s): suppressed for state=%d (active=%d paused=%d)\n",
+                 source ? source : "event", (int)s_runtime_state, g_tracker.is_game_active, g_tracker.is_paused);
+        tracker_log(nmsg);
+    }
+}
+
+static void evaluate_boot_tracking_state(const DetectedGameInfo *info) {
+    if (!info) return;
+    TrackerDbStatus init_db_status = tracker_db_query(info->game_id);
+    if (init_db_status == TRACKER_DB_ERR_CORRUPT) {
+        s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+        s_error_cause = TRACKER_ERR_CAUSE_STORAGE_CORRUPT;
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_boot_osd_pending = 1;
+        tracker_log("[GameDiaryPPSSPP] tracker.dat corrupt on boot. Entering SAFE_DORMANT mode.\n");
+    } else if (init_db_status == TRACKER_DB_ERR_IO) {
+        s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+        s_error_cause = TRACKER_ERR_CAUSE_STORAGE_IO;
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_boot_osd_pending = 1;
+        tracker_log("[GameDiaryPPSSPP] tracker.dat I/O error on boot. Entering SAFE_DORMANT mode.\n");
+    } else if (init_db_status == TRACKER_DB_STATE_BLOCKED) {
+        s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+        s_error_cause = TRACKER_ERR_CAUSE_NONE;
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_boot_osd_pending = 1;
+        tracker_log("[GameDiaryPPSSPP] Game is in tracker.dat blocklist. Entering DORMANT mode.\n");
+    } else {
+        /* ACTIVE or NOT_FOUND (Default ON) */
+        s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+        int ares = tracker_core_attach_game(&g_tracker, info);
+        if (ares != GDIARY_OK) {
+            s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+            s_error_cause = TRACKER_ERR_CAUSE_ATTACH_FAILED;
+            tracker_core_reconcile_force_pause(&g_tracker);
+            s_boot_osd_pending = 1;
+            char emsg[128];
+            snprintf(emsg, sizeof(emsg), "[GameDiaryPPSSPP] tracker_core_attach_game failed (err=%d). Entering SAFE_DORMANT mode.\n", ares);
+            tracker_log(emsg);
+        } else {
+            s_error_cause = TRACKER_ERR_CAUSE_NONE;
+            s_boot_osd_pending = 1;
+            tracker_log("[GameDiaryPPSSPP] Game attached and tracking ACTIVE.\n");
+        }
+    }
+}
+
+static void handle_hotkey_toggle(const DetectedGameInfo *info) {
+    if (!info) return;
+    s_boot_osd_pending = 0;
+    s_load_state_osd_pending = 0;
+
+    if (s_runtime_state == TRACKER_RUN_STATE_SAFE_DORMANT) {
+        const char *err_msg = get_error_osd_text();
+        tracker_log("[GameDiaryPPSSPP] Hotkey rejected: safe dormant active.\n");
+        osd_notification_show(err_msg, 0);
+    } else if (s_runtime_state == TRACKER_RUN_STATE_STORAGE_ERROR) {
+        tracker_log("[GameDiaryPPSSPP] Hotkey rejected: storage error compensation pending.\n");
+        osd_notification_show("GameDiary - Storage Error", 0);
+    } else if (s_runtime_state == TRACKER_RUN_STATE_ACTIVE) {
+        /* Active -> Toggle OFF */
+        tracker_core_pause(&g_tracker);
+        int add_res = tracker_db_add(info->game_id);
+        if (add_res != 0) {
+            /* Write failed: rollback in-memory */
+            tracker_core_resume(&g_tracker);
+            const char *err_msg = (add_res == TRACKER_DB_ERR_CORRUPT)
+                                  ? "GameDiary - Storage Corrupt"
+                                  : "GameDiary - Storage Error";
+            osd_notification_show(err_msg, 0);
+            tracker_log("[GameDiaryPPSSPP] Hotkey toggle OFF failed to persist. Rolled back to ACTIVE.\n");
+        } else {
+            s_error_cause = TRACKER_ERR_CAUSE_NONE;
+            s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+            osd_notification_show("GameDiary Tracker OFF", 0);
+            tracker_log("[GameDiaryPPSSPP] Hotkey combo: Game added to blocklist. Tracker toggled OFF\n");
+        }
+    } else if (s_runtime_state == TRACKER_RUN_STATE_DORMANT) {
+        /* Dormant -> Toggle ON */
+        int rem_res = tracker_db_remove(info->game_id);
+        if (rem_res != 0) {
+            const char *err_msg = (rem_res == TRACKER_DB_ERR_CORRUPT)
+                                  ? "GameDiary - Storage Corrupt"
+                                  : "GameDiary - Storage Error";
+            osd_notification_show(err_msg, 0);
+            tracker_log("[GameDiaryPPSSPP] Hotkey toggle ON failed to remove from tracker.dat.\n");
+        } else {
+            int att_res = tracker_core_attach_game(&g_tracker, info);
+            if (att_res == GDIARY_OK) {
+                s_error_cause = TRACKER_ERR_CAUSE_NONE;
+                s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+                osd_notification_show("GameDiary Tracker ON", 1);
+                tracker_log("[GameDiaryPPSSPP] Hotkey combo: Game removed from blocklist. Tracker toggled ON\n");
+            } else {
+                /* Attach failed: compensate by adding back to blocklist */
+                int comp_res = tracker_db_add(info->game_id);
+                if (comp_res == 0) {
+                    s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+                    osd_notification_show("GameDiary - Attach Failed", 0);
+                    tracker_log("[GameDiaryPPSSPP] Attach failed; compensation restored blocklist. State remains DORMANT.\n");
+                } else {
+                    /* Double fault */
+                    s_runtime_state = TRACKER_RUN_STATE_STORAGE_ERROR;
+                    s_error_cause = TRACKER_ERR_CAUSE_STORAGE_IO;
+                    s_dirty_compensation_needed = 1;
+                    g_tracker.is_game_active = 0;
+                    g_tracker.is_paused = 1;
+                    osd_notification_show("GameDiary - Storage Error", 0);
+                    tracker_log("[GameDiaryPPSSPP] CRITICAL: Double fault in toggle ON! Entering STORAGE_ERROR.\n");
+                }
+            }
+        }
+    }
+}
+
+static int reconcile_tracker_with_disk(const DetectedGameInfo *info) {
+    if (!info) return 0;
+    TrackerRuntimeState prev_state = s_runtime_state;
+
+    if (s_dirty_compensation_needed) {
+        tracker_log("[GameDiaryPPSSPP] Storage Error Recovery: Prioritizing dirty compensation...\n");
+        int comp_res = tracker_db_add(info->game_id);
+        if (comp_res == 0) {
+            s_dirty_compensation_needed = 0;
+            s_error_cause = TRACKER_ERR_CAUSE_NONE;
+            s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+            tracker_log("[GameDiaryPPSSPP] Storage Error Recovery: Compensation succeeded. Restored to DORMANT.\n");
+        } else {
+            s_error_cause = TRACKER_ERR_CAUSE_STORAGE_IO;
+            tracker_log("[GameDiaryPPSSPP] Storage Error Recovery: Retry failed. Retaining STORAGE_ERROR.\n");
+        }
+    } else {
+        TrackerDbStatus cur_db_status = tracker_db_query(info->game_id);
+        if (cur_db_status == TRACKER_DB_STATE_BLOCKED) {
+            if (s_runtime_state == TRACKER_RUN_STATE_ACTIVE || (g_tracker.is_game_active && !g_tracker.is_paused)) {
+                tracker_log("[GameDiaryPPSSPP] Reconciler: Disk is BLOCKED but memory is ACTIVE (Save State detected). Force pausing.\n");
+                tracker_core_reconcile_force_pause(&g_tracker);
+                s_error_cause = TRACKER_ERR_CAUSE_NONE;
+                s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+            }
+        } else if (cur_db_status == TRACKER_DB_STATE_ACTIVE || cur_db_status == TRACKER_DB_ERR_NOT_FOUND) {
+            if (s_runtime_state == TRACKER_RUN_STATE_DORMANT ||
+                (s_runtime_state == TRACKER_RUN_STATE_ACTIVE && (!g_tracker.is_game_active || g_tracker.is_paused))) {
+                tracker_log("[GameDiaryPPSSPP] Reconciler: Disk is ACTIVE/NOT_FOUND but memory is paused/dormant. Attaching/resuming.\n");
+                int op_res = GDIARY_OK;
+                if (!g_tracker.is_game_active) {
+                    op_res = tracker_core_attach_game(&g_tracker, info);
+                } else if (g_tracker.is_paused) {
+                    op_res = tracker_core_resume(&g_tracker);
+                }
+                if (op_res == GDIARY_OK && g_tracker.is_game_active && !g_tracker.is_paused) {
+                    s_error_cause = TRACKER_ERR_CAUSE_NONE;
+                    s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+                } else {
+                    tracker_core_reconcile_force_pause(&g_tracker);
+                    s_error_cause = TRACKER_ERR_CAUSE_ATTACH_FAILED;
+                    s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+                    tracker_log("[GameDiaryPPSSPP] Reconciler: Failed to attach/resume; entering SAFE_DORMANT.\n");
+                }
+            }
+        } else if (cur_db_status == TRACKER_DB_ERR_CORRUPT || cur_db_status == TRACKER_DB_ERR_IO) {
+            if (s_runtime_state != TRACKER_RUN_STATE_SAFE_DORMANT) {
+                tracker_log("[GameDiaryPPSSPP] Reconciler: Disk error/corrupt detected. Transitioning to SAFE_DORMANT.\n");
+                tracker_core_reconcile_force_pause(&g_tracker);
+                s_error_cause = (cur_db_status == TRACKER_DB_ERR_CORRUPT)
+                                ? TRACKER_ERR_CAUSE_STORAGE_CORRUPT
+                                : TRACKER_ERR_CAUSE_STORAGE_IO;
+                s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+            }
+        }
+    }
+
+    return (s_runtime_state != prev_state) ? 1 : 0;
+}
+
+static void process_hook_and_auto_osd(const DetectedGameInfo *info, int hook_res, u32 now_ms, u32 *last_tick_time_ms) {
+    if (hook_res == OSD_HOOK_RECOVERED) {
+        /* Load State detected via hook recovery: cancel any restored hotkey hold and reconcile immediately */
+        input_combo_cancel_hold();
+        osd_notification_on_time_discontinuity(now_ms);
+        s_boot_osd_pending = 0;
+        s_load_state_osd_pending = 1;
+        reconcile_tracker_with_disk(info);
+        s_load_state_osd_pending = 0;
+        notify_effective_tracker_state("load_state");
+        if (last_tick_time_ms) {
+            *last_tick_time_ms = now_ms;
+        }
+        return;
+    }
+
+    if (s_load_state_osd_pending && hook_res != OSD_HOOK_FAILED) {
+        reconcile_tracker_with_disk(info);
+        s_load_state_osd_pending = 0;
+        notify_effective_tracker_state("load_state");
+        if (last_tick_time_ms) {
+            *last_tick_time_ms = now_ms;
+        }
+    }
+
+    if (s_boot_osd_pending && hook_res != OSD_HOOK_FAILED) {
+        s_boot_osd_pending = 0;
+        notify_effective_tracker_state("boot");
+    }
+}
+
+static int poll_and_handle_game_switch(DetectedGameInfo *cur_info,
+                                       GameSwitchMonitor *mon,
+                                       int hook_res,
+                                       u32 now_ms,
+                                       u32 *last_tick_time_ms) {
+    if (!cur_info || !mon) return 0;
+
+    DetectedGameInfo probed_info;
+    int probe_res = game_detector_poll_runtime_change(cur_info, &mon->fingerprint, &probed_info);
+
+    if (probe_res <= 0 || !probed_info.is_identified ||
+        strcmp(probed_info.game_id, cur_info->game_id) == 0) {
+        /* Unchanged or transient error: reset candidate hysteresis, never disturb active session */
+        mon->candidate_hits = 0;
+        return 0;
+    }
+
+    /* New candidate game detected: require 2 consecutive valid probes to confirm */
+    if (mon->candidate_hits == 0 || strcmp(mon->candidate.game_id, probed_info.game_id) != 0) {
+        mon->candidate = probed_info;
+        mon->candidate_hits = 1;
+        return 0;
+    }
+
+    /* 2nd consecutive match: confirmed runtime game switch! */
+    mon->candidate_hits = 0;
+
+    char smsg[256];
+    snprintf(smsg, sizeof(smsg), "[GameDiaryPPSSPP] Runtime game switch confirmed: %s -> %s ('%s')\n",
+             cur_info->game_id, probed_info.game_id, probed_info.game_title);
+    tracker_log(smsg);
+
+    if (g_tracker.is_game_active) {
+        int close_res = tracker_core_close_active_game(&g_tracker);
+        if (close_res != GDIARY_OK) {
+            tracker_log("[GameDiaryPPSSPP] Error closing previous game during switch. Entering SAFE_DORMANT.\n");
+            tracker_core_reconcile_force_pause(&g_tracker);
+            s_error_cause = TRACKER_ERR_CAUSE_STORAGE_IO;
+            s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+            if (hook_res != OSD_HOOK_FAILED) {
+                notify_effective_tracker_state("game_switch");
+            }
+            return -1;
+        }
+    }
+
+    *cur_info = probed_info;
+    memset(&mon->fingerprint, 0, sizeof(mon->fingerprint));
+    s_boot_osd_pending = 0;
+    s_load_state_osd_pending = 0;
+    memset(&s_switch_monitor, 0, sizeof(s_switch_monitor));
+    s_dirty_compensation_needed = 0;
+
+    /* Self-exclusion check on new game */
+    if (strcmp(cur_info->game_id, GDIARY_SELF_ID) == 0 ||
+        (cur_info->is_homebrew && strstr(cur_info->found_pbp_path, "GAMEDIARY") != NULL)) {
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_error_cause = TRACKER_ERR_CAUSE_NONE;
+        s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+        return 1;
+    }
+
+    if (!plugin_config_should_capture(cur_info)) {
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_error_cause = TRACKER_ERR_CAUSE_NONE;
+        s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+        if (hook_res != OSD_HOOK_FAILED) {
+            notify_effective_tracker_state("game_switch");
+        }
+        return 1;
+    }
+
+    TrackerDbStatus db_status = tracker_db_query(cur_info->game_id);
+    if (db_status == TRACKER_DB_ERR_CORRUPT || db_status == TRACKER_DB_ERR_IO) {
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_error_cause = (db_status == TRACKER_DB_ERR_CORRUPT)
+                        ? TRACKER_ERR_CAUSE_STORAGE_CORRUPT
+                        : TRACKER_ERR_CAUSE_STORAGE_IO;
+        s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+        tracker_log("[GameDiaryPPSSPP] Game switch: tracker.dat corrupt/IO error. Entering SAFE_DORMANT.\n");
+        if (hook_res != OSD_HOOK_FAILED) {
+            notify_effective_tracker_state("game_switch");
+        }
+    } else if (db_status == TRACKER_DB_STATE_BLOCKED) {
+        tracker_core_reconcile_force_pause(&g_tracker);
+        s_error_cause = TRACKER_ERR_CAUSE_NONE;
+        s_runtime_state = TRACKER_RUN_STATE_DORMANT;
+        if (hook_res != OSD_HOOK_FAILED) {
+            notify_effective_tracker_state("game_switch");
+        }
+    } else {
+        int ares = tracker_core_attach_game(&g_tracker, cur_info);
+        if (ares != GDIARY_OK) {
+            tracker_core_reconcile_force_pause(&g_tracker);
+            s_error_cause = TRACKER_ERR_CAUSE_ATTACH_FAILED;
+            s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+            tracker_log("[GameDiaryPPSSPP] Game switch: attach_game failed. Entering SAFE_DORMANT.\n");
+            if (hook_res != OSD_HOOK_FAILED) {
+                notify_effective_tracker_state("game_switch");
+            }
+        } else {
+            s_error_cause = TRACKER_ERR_CAUSE_NONE;
+            s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+            if (hook_res != OSD_HOOK_FAILED) {
+                notify_effective_tracker_state("game_switch");
+            }
+            if (last_tick_time_ms) {
+                *last_tick_time_ms = now_ms;
+            }
+        }
+    }
+
+    return 1;
+}
 
 static void tracker_log(const char *msg) {
     sceIoMkdir("ms0:/PSP", 0777);
@@ -52,6 +450,24 @@ static void tracker_log(const char *msg) {
         sceIoWrite(fd, msg, strlen(msg));
         sceIoClose(fd);
     }
+}
+
+static SceUInt compute_adaptive_wait_us(double speed_ratio, int ui_urgent) {
+    /*
+     * tracker_wait_tick_or_stop() sleeps in virtual emulated microseconds.
+     * Target ~25ms real-time when UI is urgent (hotkey held / OSD active) and
+     * ~50ms real-time when idle, clamped to [1000us, 10000us] emulated so
+     * nominal/turbo (1.0x+) keeps 10ms slices and slow emulation (<1.0x)
+     * maintains ~25-50ms real polling without busy-looping.
+     */
+    double s = speed_ratio;
+    if (s < 0.05) s = 0.05;
+    if (s > 1.0)  s = 1.0;
+    double target_real_us = ui_urgent ? 25000.0 : 50000.0;
+    SceUInt wait_us = (SceUInt)(target_real_us * s);
+    if (wait_us < 1000U)  wait_us = 1000U;
+    if (wait_us > 10000U) wait_us = 10000U;
+    return wait_us;
 }
 
 static int tracker_wait_tick_or_stop(SceUInt micro_seconds) {
@@ -92,14 +508,22 @@ static int tracker_thread_entry(SceSize args, void *argp) {
 
     tracker_log("[GameDiaryPPSSPP] Thread entered.\n");
 
+    // Initialize per-game tracker database path and state
+    tracker_db_set_path(TRACKER_DB_DEFAULT_PATH);
+    s_runtime_state = TRACKER_RUN_STATE_ACTIVE;
+    s_dirty_compensation_needed = 0;
+    s_boot_osd_pending = 0;
+    s_load_state_osd_pending = 0;
+    memset(&s_switch_monitor, 0, sizeof(s_switch_monitor));
+
     // Load plugin configuration (reads ms0:/PSP/COMMON/GameDiary/plugin.dat)
     plugin_config_init();
     const PluginConfigRuntime *cfg = plugin_config_get();
     char cfg_msg[192];
     snprintf(cfg_msg, sizeof(cfg_msg),
-             "[GameDiaryPPSSPP] Loaded plugin.dat: icon_enabled=%d psp=%d ps1=%d hb=%d app=%d unk=%d hotkey=%d\n",
+             "[GameDiaryPPSSPP] Loaded plugin.dat: icon_enabled=%d psp=%d ps1=%d hb=%d app=%d unk=%d hotkey=%d tracker_enabled=%d\n",
              cfg->icon_enabled, cfg->capture_psp, cfg->capture_ps1, cfg->capture_homebrew,
-             cfg->capture_psp_app, cfg->capture_unknown, cfg->hotkey_enabled);
+             cfg->capture_psp_app, cfg->capture_unknown, cfg->hotkey_enabled, cfg->tracker_enabled);
     tracker_log(cfg_msg);
 
     // Poll for game detection (up to 3 seconds) BEFORE boot recovery
@@ -191,29 +615,219 @@ static int tracker_thread_entry(SceSize args, void *argp) {
         return 0;
     }
 
-    // Initialize production tracker core
+    // Initialize production tracker core (boot recovery already executed once above)
     tracker_log("[GameDiaryPPSSPP] Initializing tracker_core...\n");
-    tracker_core_init(&g_tracker, "ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals");
+    clock_provider_init("ms0:/PSP/COMMON/GameDiary/.clock_anchor.tmp");
+    tracker_core_init_ex(&g_tracker, "ms0:/PSP/COMMON/GameDiary/db", "ms0:/PSP/COMMON/GameDiary/db/journals", 1);
     tracker_log("[GameDiaryPPSSPP] tracker_core initialized successfully.\n");
 
+    input_combo_reset();
+    osd_notification_init();
+    int boot_hook_res = osd_notification_install_hook();
+
+    // Check and execute legacy migration if plugin.dat has legacy tracker_disabled == 1
+    if (plugin_config_has_legacy_tracker_disabled()) {
+        tracker_log("[GameDiaryPPSSPP] Migrating legacy tracker_disabled=1 from plugin.dat to tracker.dat...\n");
+        int mig_res = tracker_db_add(info.game_id);
+        if (mig_res == 0) {
+            plugin_config_clear_legacy_tracker_disabled();
+            tracker_log("[GameDiaryPPSSPP] Migration succeeded: byte 11 cleared, game added to tracker.dat\n");
+        } else {
+            char emsg[128];
+            snprintf(emsg, sizeof(emsg), "[GameDiaryPPSSPP] Migration failed to write tracker.dat (err=%d)\n", mig_res);
+            tracker_log(emsg);
+        }
+    }
+
+    // Determine initial tracking state based on tracker.dat query
+    evaluate_boot_tracking_state(&info);
+
     int tick_count = 0;
-    // Main tracking loop (1.0s ticks)
+#ifdef B7_HOMOLOG_HARNESS
+    b7_homolog_init();
+#endif
+    real_clock_init(&s_real_clock);
+    u32 last_tick_time_ms = real_clock_update(&s_real_clock, 0, NULL);
+    {
+        char imsg[256];
+        snprintf(imsg, sizeof(imsg),
+                 "[HK_DIAG_A_INIT] subsec=%d wall_valid=%d anchor_host=%llu anchor_real=%llu now_real=%llu spd_milli=%u\n",
+                 s_real_clock.subsecond_capable, s_real_clock.wall_valid,
+                 (unsigned long long)s_real_clock.anchor_host_us,
+                 (unsigned long long)s_real_clock.anchor_real_us,
+                 (unsigned long long)s_real_clock.now_real_us,
+                 (unsigned int)(s_real_clock.speed_ratio * 1000.0));
+        tracker_log(imsg);
+    }
+    osd_notification_set_real_time_ms(last_tick_time_ms);
+    VirtualEmuTime init_emu;
+    clock_provider_get_emu_time(&init_emu);
+    u64 last_probe_emu_us = init_emu.emu_time_us;
+    u64 last_flip_emu_us  = init_emu.emu_time_us;
+    u64 last_seen_host_epoch = g_tracker.filter.last_host_epoch;
+
+    /* Show initial boot OSD immediately if presentation hook is already available */
+    if (s_boot_osd_pending && boot_hook_res != OSD_HOOK_FAILED) {
+        s_boot_osd_pending = 0;
+        notify_effective_tracker_state("boot");
+    }
+
+    // Main tracking loop with adaptive real-time slices (10ms nominal, scaled down under slow emulation)
     while (g_running) {
-        if (tracker_wait_tick_or_stop(1000000)) {
+        const PluginConfigRuntime *wait_cfg = plugin_config_get();
+        int wait_urgent = input_combo_is_holding() ||
+                          input_combo_is_combo_pressed(wait_cfg->hotkey_enabled) ||
+                          osd_notification_is_banner_pending();
+        SceUInt wait_us = compute_adaptive_wait_us(s_real_clock.speed_ratio, wait_urgent);
+        if (tracker_wait_tick_or_stop(wait_us)) {
             break; // Stop signaled immediately, exit loop without extra tick
         }
         if (!g_running) {
             break;
         }
-        tracker_core_tick(&g_tracker);
-        tick_count++;
-        if (tick_count % 5 == 0) {
-            char tmsg[128];
-            u32 total_mem_s = g_tracker.session_accumulated_credited_s + g_tracker.slice_accumulated_credited_s;
-            snprintf(tmsg, sizeof(tmsg), "[GameDiaryPPSSPP] Tick #%d, session_accum=%us (canonical=%us, slice_pending=%us)\n",
-                     tick_count, (unsigned int)total_mem_s, (unsigned int)g_tracker.session_total_seconds,
-                     (unsigned int)g_tracker.slice_accumulated_credited_s);
-            tracker_log(tmsg);
+
+        const PluginConfigRuntime *cur_cfg = plugin_config_get();
+        int ui_urgent = input_combo_is_holding() ||
+                        input_combo_is_combo_pressed(cur_cfg->hotkey_enabled) ||
+                        osd_notification_is_banner_pending();
+        int emu_regressed = 0;
+        u32 now_ms = real_clock_update(&s_real_clock, ui_urgent, &emu_regressed);
+        {
+            InputComboDiagClockSnap csnap;
+            csnap.now_real_us = s_real_clock.now_real_us;
+            csnap.before_real_us = s_real_clock.diag_last_before_real_us;
+            csnap.after_real_us = s_real_clock.diag_last_after_real_us;
+            csnap.host_us = s_real_clock.last_seen_host_us;
+            csnap.emu_us = s_real_clock.diag_last_raw_emu_us;
+            csnap.anchor_host_us = s_real_clock.anchor_host_us;
+            csnap.anchor_real_us = s_real_clock.anchor_real_us;
+            csnap.ceiling_us = s_real_clock.diag_last_ceiling_us;
+            csnap.speed_milli = (u32)(s_real_clock.speed_ratio * 1000.0);
+            csnap.probe_count = s_real_clock.probe_count;
+            csnap.subsecond_capable = s_real_clock.subsecond_capable;
+            input_combo_diag_record_clock(&csnap);
+        }
+        osd_notification_set_real_time_ms(now_ms);
+        if (emu_regressed) {
+            input_combo_cancel_hold();
+            input_combo_diag_note_cancel(INPUT_COMBO_OUTCOME_EMU_REGRESS, now_ms);
+            osd_notification_on_time_discontinuity(now_ms);
+        }
+#ifdef B7_HOMOLOG_HARNESS
+        if (b7_homolog_is_enabled()) {
+            int rstate = (int)s_runtime_state;
+            b7_homolog_tick(now_ms, &s_real_clock, &g_tracker, &info, &rstate, tracker_log);
+            s_runtime_state = (TrackerRuntimeState)rstate;
+        }
+#endif
+
+        // Ensure presentation hook is installed once game module is resident and handle boot/Load State auto-OSD
+        int hook_res = osd_notification_install_hook();
+        process_hook_and_auto_osd(&info, hook_res, now_ms, &last_tick_time_ms);
+
+        // 1. Hotkey detection (L + R + SELECT held for 2.0s)
+        InputComboEvent ev = input_combo_poll(now_ms, cur_cfg->hotkey_enabled);
+        {
+            InputComboDiagSummary dsum;
+            while (input_combo_diag_pop_summary(&dsum)) {
+                char dmsg[512];
+                snprintf(dmsg, sizeof(dmsg),
+                         "[HK_DIAG_A #%u] out=%d fired=%d start=%u fired_ms=%u end=%u accum=%u rem=%u "
+                         "polls=%u gap_max=%u res=%d btn_down=0x%08X btn_end=0x%08X "
+                         "s_spd=%u e_spd=%u s_real=%llu e_real=%llu s_host=%llu e_host=%llu "
+                         "s_emu=%llu e_emu=%llu s_ceil=%llu e_ceil=%llu s_anch=(%llu,%llu) e_anch=(%llu,%llu) probes=%u->%u\n",
+                         (unsigned int)dsum.attempt_id, (int)dsum.outcome, dsum.was_fired,
+                         (unsigned int)dsum.start_now_ms, (unsigned int)dsum.fired_now_ms,
+                         (unsigned int)dsum.end_now_ms, (unsigned int)dsum.accum_ms, (unsigned int)dsum.remaining_ms,
+                         (unsigned int)dsum.poll_count, (unsigned int)dsum.max_gap_ms,
+                         dsum.last_peek_res, (unsigned int)dsum.down_buttons, (unsigned int)dsum.up_buttons,
+                         (unsigned int)dsum.start_clk.speed_milli, (unsigned int)dsum.end_clk.speed_milli,
+                         (unsigned long long)dsum.start_clk.now_real_us, (unsigned long long)dsum.end_clk.now_real_us,
+                         (unsigned long long)dsum.start_clk.host_us, (unsigned long long)dsum.end_clk.host_us,
+                         (unsigned long long)dsum.start_clk.emu_us, (unsigned long long)dsum.end_clk.emu_us,
+                         (unsigned long long)dsum.start_clk.ceiling_us, (unsigned long long)dsum.end_clk.ceiling_us,
+                         (unsigned long long)dsum.start_clk.anchor_host_us, (unsigned long long)dsum.start_clk.anchor_real_us,
+                         (unsigned long long)dsum.end_clk.anchor_host_us, (unsigned long long)dsum.end_clk.anchor_real_us,
+                         (unsigned int)dsum.start_clk.probe_count, (unsigned int)dsum.end_clk.probe_count);
+                tracker_log(dmsg);
+            }
+        }
+        int trigger_toggle = (ev == INPUT_COMBO_TOGGLE);
+
+        // Check external test trigger file if present
+        SceUID tfd = sceIoOpen("ms0:/PSP/COMMON/GameDiary/test_trigger.cmd", PSP_O_RDONLY, 0777);
+        if (tfd >= 0) {
+            sceIoClose(tfd);
+            sceIoRemove("ms0:/PSP/COMMON/GameDiary/test_trigger.cmd");
+            trigger_toggle = 1;
+        }
+
+        if (trigger_toggle) {
+            handle_hotkey_toggle(&info);
+        }
+
+        // 2. Render OSD notification if active (fallback path if presentation hook not installed or stale)
+        if (osd_notification_should_use_fallback(now_ms) && osd_notification_is_active(now_ms)) {
+#ifndef TESTING
+            sceDisplayWaitVblankStart();
+#endif
+            osd_notification_render(now_ms);
+        }
+
+        // 3. Adaptive Model C probing (10ms..1000ms virtual depending on speed ratio)
+        VirtualEmuTime cur_emu_probe;
+        clock_provider_get_emu_time(&cur_emu_probe);
+        u64 emu_since_probe = (cur_emu_probe.emu_time_us >= last_probe_emu_us)
+                              ? (cur_emu_probe.emu_time_us - last_probe_emu_us)
+                              : 1000000ULL;
+        u64 emu_since_flip  = (cur_emu_probe.emu_time_us >= last_flip_emu_us)
+                              ? (cur_emu_probe.emu_time_us - last_flip_emu_us)
+                              : 0ULL;
+        u32 wall_since_probe_ms = now_ms - last_tick_time_ms;
+
+        if (clock_filter_should_probe(&g_tracker.filter, emu_since_probe, emu_since_flip, wall_since_probe_ms)) {
+            last_probe_emu_us = cur_emu_probe.emu_time_us;
+            last_tick_time_ms = now_ms;
+
+            /* ========================================================
+             * Etapa 0: Detecção de troca de jogo em runtime (B2)
+             * ======================================================== */
+            poll_and_handle_game_switch(&info, &s_switch_monitor, hook_res, now_ms, &last_tick_time_ms);
+
+            /* ========================================================
+             * Etapa A: Reconciliação com disco e prioridade de compensação
+             * ======================================================== */
+            int state_changed = reconcile_tracker_with_disk(&info);
+            if (state_changed) {
+                if (hook_res != OSD_HOOK_FAILED) {
+                    notify_effective_tracker_state("reconcile");
+                } else {
+                    s_load_state_osd_pending = 1;
+                }
+            }
+
+            /* ========================================================
+             * Etapa B: Tick de contabilização (Modelo C)
+             * ======================================================== */
+            if (s_runtime_state == TRACKER_RUN_STATE_ACTIVE && g_tracker.is_game_active && !g_tracker.is_paused) {
+                u32 prev_credited = g_tracker.filter.session_accumulated_credited_s;
+                tracker_core_tick(&g_tracker);
+                if (g_tracker.filter.last_host_epoch != last_seen_host_epoch) {
+                    last_seen_host_epoch = g_tracker.filter.last_host_epoch;
+                    last_flip_emu_us = cur_emu_probe.emu_time_us;
+                }
+                if (g_tracker.filter.session_accumulated_credited_s != prev_credited) {
+                    tick_count++;
+                    if (tick_count % 5 == 0) {
+                        char tmsg[128];
+                        u32 total_mem_s = g_tracker.session_accumulated_credited_s + g_tracker.slice_accumulated_credited_s;
+                        snprintf(tmsg, sizeof(tmsg), "[GameDiaryPPSSPP] Tick #%d, session_accum=%us (canonical=%us, slice_pending=%us)\n",
+                                 tick_count, (unsigned int)total_mem_s, (unsigned int)g_tracker.session_total_seconds,
+                                 (unsigned int)g_tracker.slice_accumulated_credited_s);
+                        tracker_log(tmsg);
+                    }
+                }
+            }
         }
     }
 
@@ -226,6 +840,7 @@ static int tracker_thread_entry(SceSize args, void *argp) {
         tracker_log(smsg);
     }
     g_shutdown_status = shut_res;
+    osd_notification_shutdown();
     tracker_log("[GameDiaryPPSSPP] Shutdown complete.\n");
     return 0; // Worker thread entry point MUST always return 0 on normal exit
 }
@@ -465,7 +1080,38 @@ void main_test_set_running(int r) { g_running = r; }
 int main_test_get_running(void) { return g_running; }
 TrackerCore *main_test_get_tracker(void) { return &g_tracker; }
 int main_test_wait_tick_or_stop(SceUInt usec) { return tracker_wait_tick_or_stop(usec); }
+SceUInt main_test_compute_adaptive_wait_us(double speed_ratio, int ui_urgent) {
+    return compute_adaptive_wait_us(speed_ratio, ui_urgent);
+}
 int main_test_tracker_thread_entry(SceSize args, void *argp) { return tracker_thread_entry(args, argp); }
 int main_test_get_shutdown_status(void) { return g_shutdown_status; }
 void main_test_set_shutdown_status(int s) { g_shutdown_status = s; }
+int main_test_get_runtime_state(void) { return (int)s_runtime_state; }
+void main_test_set_runtime_state(int st) { s_runtime_state = (TrackerRuntimeState)st; }
+int main_test_get_dirty_compensation(void) { return s_dirty_compensation_needed; }
+void main_test_set_dirty_compensation(int c) { s_dirty_compensation_needed = c; }
+void main_test_set_boot_osd_pending(int p) { s_boot_osd_pending = p; }
+int  main_test_get_boot_osd_pending(void) { return s_boot_osd_pending; }
+void main_test_set_load_state_osd_pending(int p) { s_load_state_osd_pending = p; }
+int  main_test_get_load_state_osd_pending(void) { return s_load_state_osd_pending; }
+void main_test_set_error_cause(int c) { s_error_cause = (TrackerErrorCause)c; }
+int  main_test_get_error_cause(void) { return (int)s_error_cause; }
+void main_test_evaluate_boot_state(const DetectedGameInfo *info) { evaluate_boot_tracking_state(info); }
+void main_test_handle_hotkey_toggle(const DetectedGameInfo *info) { handle_hotkey_toggle(info); }
+int  main_test_reconcile_with_disk(const DetectedGameInfo *info) { return reconcile_tracker_with_disk(info); }
+void main_test_process_hook_and_auto_osd(const DetectedGameInfo *info, int hook_res, u32 now_ms, u32 *last_tick_ms) {
+    process_hook_and_auto_osd(info, hook_res, now_ms, last_tick_ms);
+}
+int main_test_poll_and_switch_game(DetectedGameInfo *info, GameProbeFingerprint *fp, DetectedGameInfo *cand,
+                                   int *hits, int hook_res, u32 now_ms, u32 *last_tick_ms) {
+    GameSwitchMonitor mon;
+    mon.fingerprint = *fp;
+    mon.candidate = *cand;
+    mon.candidate_hits = *hits;
+    int res = poll_and_handle_game_switch(info, &mon, hook_res, now_ms, last_tick_ms);
+    *fp = mon.fingerprint;
+    *cand = mon.candidate;
+    *hits = mon.candidate_hits;
+    return res;
+}
 #endif

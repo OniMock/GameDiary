@@ -65,6 +65,26 @@ void game_detector_normalize_id(const char *raw_id, char *out_id, size_t max_len
 /* Calculate canonical 32-bit game UID hash from game_id */
 u32  game_detector_calc_uid(const char *game_id);
 
+/* Lightweight runtime game-switch probe fingerprint */
+typedef struct {
+    int  initialized;
+    int  disc0_present;
+    u32  sfo_crc32;
+    int  has_module;
+    char module_name[32];
+    u32  text_addr;
+    u32  text_size;
+} GameProbeFingerprint;
+
+/* Poll for runtime game change without unnecessary directory enumeration.
+ * Returns:
+ *   0  = unchanged (or fingerprint initialized for current game)
+ *   1  = valid new game candidate populated in out_new_info
+ *  <0  = transient error / not found / ambiguous (do not switch) */
+int game_detector_poll_runtime_change(const DetectedGameInfo *current_info,
+                                      GameProbeFingerprint *fp,
+                                      DetectedGameInfo *out_new_info);
+
 #ifdef __cplusplus
 }
 #endif

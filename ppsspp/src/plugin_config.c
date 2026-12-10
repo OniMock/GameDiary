@@ -12,7 +12,9 @@
 #include <string.h>
 #include <stdio.h>
 
-static PluginConfigRuntime g_config = { 0, 1, 1, 1, 1, 1, 1 };
+static PluginConfigRuntime g_config = { 1, 1, 1, 1, 1, 1, 1, 1 };
+static char s_current_config_path[160] = PLUGIN_CONFIG_DEFAULT_PATH;
+static int s_legacy_tracker_disabled_detected = 0;
 
 static int is_supported_version(u32 version) {
     return version == PLUGIN_CONFIG_VERSION_V1 ||
@@ -26,14 +28,15 @@ static u8 clamp_flag(u8 value, u8 fallback) {
 }
 
 static void apply_defaults(void) {
-    /* Safe defaults: hotkey off, icons on, capture all categories on */
-    g_config.hotkey_enabled   = 0;
+    /* Safe defaults: hotkey on, icons on, capture all categories on, tracker enabled on */
+    g_config.hotkey_enabled   = 1;
     g_config.icon_enabled     = 1;
     g_config.capture_psp      = 1;
     g_config.capture_ps1      = 1;
     g_config.capture_homebrew = 1;
     g_config.capture_psp_app  = 1;
     g_config.capture_unknown  = 1;
+    g_config.tracker_enabled  = 1;
 }
 
 static int read_config_file(const char *path, PluginConfigFile *out) {
@@ -95,12 +98,24 @@ static void apply_file_to_runtime(const PluginConfigFile *file) {
     } else {
         g_config.capture_unknown  = 1;
     }
+
+    /* Offset 11 (reserved[0]): legacy transitional tracker_disabled detection */
+    if (file->version == PLUGIN_CONFIG_VERSION && file->reserved[0] == 1) {
+        s_legacy_tracker_disabled_detected = 1;
+        g_config.tracker_enabled = 0;
+    } else {
+        s_legacy_tracker_disabled_detected = 0;
+        g_config.tracker_enabled = 1;
+    }
 }
 
 void plugin_config_init_with_path(const char *path) {
     apply_defaults();
 
     const char *target_path = path ? path : PLUGIN_CONFIG_DEFAULT_PATH;
+    strncpy(s_current_config_path, target_path, sizeof(s_current_config_path) - 1);
+    s_current_config_path[sizeof(s_current_config_path) - 1] = '\0';
+
     PluginConfigFile file;
     if (read_config_file(target_path, &file) != 0) {
         return;
@@ -119,6 +134,130 @@ void plugin_config_init(void) {
 
 const PluginConfigRuntime *plugin_config_get(void) {
     return &g_config;
+}
+
+int plugin_config_is_tracker_enabled(void) {
+    return g_config.tracker_enabled ? 1 : 0;
+}
+
+int plugin_config_set_tracker_enabled_with_path(const char *path, int enabled) {
+    const char *target_path = path ? path : s_current_config_path;
+    PluginConfigFile file;
+
+    /* Read existing configuration to preserve all user settings */
+    if (read_config_file(target_path, &file) != 0 || !is_supported_version(file.version)) {
+        memset(&file, 0, sizeof(file));
+        file.version = PLUGIN_CONFIG_VERSION;
+        file.hotkey_enabled = g_config.hotkey_enabled;
+        file.icon_enabled = g_config.icon_enabled;
+        file.capture_psp = g_config.capture_psp;
+        file.capture_ps1 = g_config.capture_ps1;
+        file.capture_homebrew = g_config.capture_homebrew;
+        file.capture_psp_app = g_config.capture_psp_app;
+        file.capture_unknown = g_config.capture_unknown;
+    } else {
+        if (file.version < PLUGIN_CONFIG_VERSION_V2) {
+            file.icon_enabled = g_config.icon_enabled;
+        }
+        if (file.version < PLUGIN_CONFIG_VERSION_V3) {
+            file.capture_psp = g_config.capture_psp;
+            file.capture_ps1 = g_config.capture_ps1;
+            file.capture_homebrew = g_config.capture_homebrew;
+            file.capture_psp_app = g_config.capture_psp_app;
+        }
+        if (file.version < PLUGIN_CONFIG_VERSION) {
+            file.capture_unknown = g_config.capture_unknown;
+        }
+        file.version = PLUGIN_CONFIG_VERSION;
+    }
+
+    file.reserved[0] = (enabled ? 0 : 1);
+
+    /* Write via atomic temporary file */
+    char tmp_path[180];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    SceUID fd = sceIoOpen(tmp_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int bytes_written = sceIoWrite(fd, &file, sizeof(file));
+    sceIoClose(fd);
+
+    if (bytes_written != (int)sizeof(file)) {
+        sceIoRemove(tmp_path);
+        return -2;
+    }
+
+    /* Replace target file atomically */
+    sceIoRemove(target_path);
+    if (sceIoRename(tmp_path, target_path) < 0) {
+        /* Fallback if host filesystem rejects rename over deleted file */
+        fd = sceIoOpen(target_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+        if (fd >= 0) {
+            sceIoWrite(fd, &file, sizeof(file));
+            sceIoClose(fd);
+        }
+        sceIoRemove(tmp_path);
+    }
+
+    g_config.tracker_enabled = enabled ? 1 : 0;
+    return 0;
+}
+
+int plugin_config_set_tracker_enabled(int enabled) {
+    return plugin_config_set_tracker_enabled_with_path(NULL, enabled);
+}
+
+int plugin_config_has_legacy_tracker_disabled(void) {
+    return s_legacy_tracker_disabled_detected;
+}
+
+int plugin_config_clear_legacy_tracker_disabled_with_path(const char *path) {
+    const char *target_path = path ? path : s_current_config_path;
+    PluginConfigFile file;
+
+    if (read_config_file(target_path, &file) != 0 || !is_supported_version(file.version)) {
+        return -1;
+    }
+
+    /* Zero out all 21 reserved bytes to conform strictly to canonical PSP schema */
+    memset(file.reserved, 0, sizeof(file.reserved));
+
+    char tmp_path[180];
+    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", target_path);
+
+    SceUID fd = sceIoOpen(tmp_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (fd < 0) {
+        return -1;
+    }
+
+    int bytes_written = sceIoWrite(fd, &file, sizeof(file));
+    sceIoClose(fd);
+
+    if (bytes_written != (int)sizeof(file)) {
+        sceIoRemove(tmp_path);
+        return -2;
+    }
+
+    sceIoRemove(target_path);
+    if (sceIoRename(tmp_path, target_path) < 0) {
+        fd = sceIoOpen(target_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+        if (fd >= 0) {
+            sceIoWrite(fd, &file, sizeof(file));
+            sceIoClose(fd);
+        }
+        sceIoRemove(tmp_path);
+    }
+
+    s_legacy_tracker_disabled_detected = 0;
+    g_config.tracker_enabled = 1;
+    return 0;
+}
+
+int plugin_config_clear_legacy_tracker_disabled(void) {
+    return plugin_config_clear_legacy_tracker_disabled_with_path(NULL);
 }
 
 int plugin_config_should_capture_category(u8 category, int is_psp_app) {

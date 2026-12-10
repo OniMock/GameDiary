@@ -15,7 +15,11 @@ SRCS = ../src/journal_serialization.c \
        ../src/journal_migrator.c \
        ../src/icon_capture.c \
        ../src/tracker_core.c \
+       ../src/tracker_db.c \
        ../src/plugin_config.c \
+       ../src/input_combo.c \
+       ../src/osd_notification.c \
+       ../src/real_clock.c \
        ../src/main.c \
        ../../src/common/storage.c \
        ../../src/common/utils.c \
@@ -36,6 +40,10 @@ SRCS = ../src/journal_serialization.c \
        test_plugin_config.c \
        test_module_lifecycle.c \
        test_fuzzing.c \
+       test_input_combo.c \
+       test_osd_notification.c \
+       test_tracker_toggle.c \
+       test_clock_integration.c \
        test_runner.c
 
 OBJS = $(SRCS:.c=.o)
@@ -52,13 +60,16 @@ $(TARGET): $(OBJS)
 
 test: $(TARGET)
 	./$(TARGET)
+	@if command -v python3 >/dev/null 2>&1 && [ -f test_check_ppsspp_coverage.py ]; then \
+		python3 -m unittest test_check_ppsspp_coverage.py; \
+	fi
 
 coverage: test
 	@if command -v lcov >/dev/null 2>&1; then \
 		lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc branch_coverage=1 --ignore-errors inconsistent,gcov,unused || \
 		lcov --capture --directory . --directory ../src --output-file coverage_raw.info --rc lcov_branch_coverage=1; \
-		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc branch_coverage=1 --ignore-errors inconsistent,unused || \
-		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' --output-file coverage_ppsspp.info --rc lcov_branch_coverage=1; \
+		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' '*/mock_pspkernel.h' --output-file coverage_ppsspp.info --rc branch_coverage=1 --ignore-errors inconsistent,unused || \
+		lcov --remove coverage_raw.info '*/tests/*' '*/usr/*' '*/mock_pspkernel.h' --output-file coverage_ppsspp.info --rc lcov_branch_coverage=1; \
 		genhtml coverage_ppsspp.info --output-directory coverage_html --branch-coverage || true; \
 		lcov --list coverage_ppsspp.info --rc branch_coverage=1 || lcov --list coverage_ppsspp.info; \
 	else \

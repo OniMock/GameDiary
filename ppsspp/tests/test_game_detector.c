@@ -734,6 +734,216 @@ TEST_CASE(test_game_detector_scenario_15_identical_binaries_prefers_ms0_path) {
     ASSERT_STR_EQ(info.game_title, "Sonic The Hedgehog");
 }
 
+TEST_CASE(test_game_detector_corrupt_pbp_sfo_and_elf_fallback) {
+    mock_vfs_reset();
+    mock_reset_active_modules();
+
+    /* 1. Corrupt PBP offsets (offset[0] beyond file size) */
+    u8 bad_pbp[40];
+    memset(bad_pbp, 0, sizeof(bad_pbp));
+    bad_pbp[0] = 0x00; bad_pbp[1] = 'P'; bad_pbp[2] = 'B'; bad_pbp[3] = 'P';
+    put_le32(&bad_pbp[8], 9999); /* param.sfo offset > file size */
+    put_le32(&bad_pbp[12], 10000);
+    mock_vfs_write_file("ms0:/PSP/GAME/BADPBP/EBOOT.PBP", bad_pbp, sizeof(bad_pbp));
+    DetectedGameInfo info;
+    ASSERT_TRUE(game_detector_identify_from_file("ms0:/PSP/GAME/BADPBP/EBOOT.PBP", &info) != GDIARY_OK);
+
+    /* 2. Valid PBP wrapper with corrupt SFO magic */
+    u8 bad_sfo_pbp[80];
+    memset(bad_sfo_pbp, 0, sizeof(bad_sfo_pbp));
+    bad_sfo_pbp[0] = 0x00; bad_sfo_pbp[1] = 'P'; bad_sfo_pbp[2] = 'B'; bad_sfo_pbp[3] = 'P';
+    put_le32(&bad_sfo_pbp[8], 40);
+    put_le32(&bad_sfo_pbp[12], 80);
+    memcpy(&bad_sfo_pbp[40], "NOPE", 4);
+    mock_vfs_write_file("ms0:/PSP/GAME/BADSFO/EBOOT.PBP", bad_sfo_pbp, sizeof(bad_sfo_pbp));
+    ASSERT_TRUE(game_detector_identify_from_file("ms0:/PSP/GAME/BADSFO/EBOOT.PBP", &info) != GDIARY_OK);
+
+    /* 3. PBP with valid PARAM.SFO and DATA.PSP > 16384 bytes so 64B overlap seek triggers */
+    static u8 big_pbp[20000];
+    memset(big_pbp, 0, sizeof(big_pbp));
+    size_t pbp_sz = build_synthetic_pbp_full(big_pbp, "ULUS10160", "Big ELF Game", "MG", "BigMod", NULL, 0, 1);
+    /* Expand DATA.PSP region (offset[5] - offset[4]) beyond 16384 bytes and move module name past 16384 */
+    u32 data_psp_ofs = (u32)(big_pbp[24] | (big_pbp[25] << 8) | (big_pbp[26] << 16) | (big_pbp[27] << 24));
+    (void)pbp_sz;
+    put_le32(&big_pbp[28], sizeof(big_pbp)); /* data.psar = end of file */
+    if (data_psp_ofs + 17000 < sizeof(big_pbp)) {
+        memset(&big_pbp[data_psp_ofs], 0, sizeof(big_pbp) - data_psp_ofs);
+        memcpy(&big_pbp[data_psp_ofs], "\x7f" "ELF", 4);
+        memcpy(&big_pbp[data_psp_ofs + 17000], "BigMod", 7);
+    }
+    SceKernelModuleInfo big_mod;
+    memset(&big_mod, 0, sizeof(big_mod));
+    strncpy(big_mod.name, "BigMod", sizeof(big_mod.name) - 1);
+    big_mod.text_size = 500000;
+    mock_set_active_modules(&big_mod, 1);
+    mock_vfs_write_file("ms0:/PSP/GAME/ELFONLY/EBOOT.PBP", big_pbp, sizeof(big_pbp));
+    ASSERT_EQ(game_detector_identify_from_file(NULL, &info), GDIARY_OK);
+    ASSERT_EQ(info.is_identified, 1);
+    ASSERT_STR_EQ(info.game_title, "Big ELF Game");
+    mock_reset_active_modules();
+}
+
+TEST_CASE(test_game_detector_fingerprint_cache_paths) {
+    mock_vfs_reset();
+    mock_reset_active_modules();
+
+    /* 1. disc0 PARAM.SFO fingerprint cache hit */
+    u8 sfo[512];
+    memset(sfo, 0, sizeof(sfo));
+    sfo[0] = 0x00; sfo[1] = 'P'; sfo[2] = 'S'; sfo[3] = 'F';
+    put_le32(&sfo[4], 0x00000101);
+    put_le32(&sfo[8], 52);
+    put_le32(&sfo[12], 80);
+    put_le32(&sfo[16], 2);
+    memcpy(&sfo[52], "DISC_ID\0TITLE\0", 14);
+    memcpy(&sfo[80], "ULUS10160\0", 10);
+    memcpy(&sfo[96], "Test Disc\0", 10);
+    put_le16(&sfo[20], 0); put_le16(&sfo[22], 0x0204); put_le32(&sfo[24], 10); put_le32(&sfo[28], 16); put_le32(&sfo[32], 0);
+    put_le16(&sfo[36], 8); put_le16(&sfo[38], 0x0204); put_le32(&sfo[40], 10); put_le32(&sfo[44], 64); put_le32(&sfo[48], 16);
+    mock_vfs_write_file("disc0:/PSP_GAME/PARAM.SFO", sfo, 150);
+
+    GameProbeFingerprint fp;
+    memset(&fp, 0, sizeof(fp));
+    DetectedGameInfo cur, next;
+    memset(&cur, 0, sizeof(cur));
+    memset(&next, 0, sizeof(next));
+    cur.is_identified = 1; /* Start with identified=1 and fp.initialized=0 to hit L686-689 on 2nd call */
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 1);
+    cur = next;
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 0);
+    ASSERT_EQ(fp.initialized, 1);
+
+    /* 2. PBP module fingerprint cache hit */
+    mock_vfs_reset();
+    SceKernelModuleInfo mod;
+    memset(&mod, 0, sizeof(mod));
+    strncpy(mod.name, "CacheMod", sizeof(mod.name) - 1);
+    mod.text_addr = 0x08804000;
+    mod.text_size = 500000;
+    mock_set_active_modules(&mod, 1);
+
+    u8 pbp[8192];
+    size_t sz = build_synthetic_pbp_full(pbp, "CACHE1", "Cache Game", "MG", "CacheMod", NULL, 0, 1);
+    mock_vfs_write_file("ms0:/PSP/GAME/Cache/EBOOT.PBP", pbp, sz);
+
+    memset(&fp, 0, sizeof(fp));
+    memset(&cur, 0, sizeof(cur));
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 1);
+    cur = next;
+    game_detector_poll_runtime_change(&cur, &fp, &next);
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 0);
+    mock_reset_active_modules();
+
+    /* 2b. No active module -> L279 & L715, plus 2 distinct PBPs -> L537-538 */
+    u8 pbp2[8192];
+    size_t sz2 = build_synthetic_pbp_full(pbp2, "CACHE2", "Other Cache Game", "MG", "OtherMod", NULL, 0, 1);
+    mock_vfs_write_file("ms0:/PSP/GAME/Cache2/EBOOT.PBP", pbp2, sz2);
+    ASSERT_EQ(game_detector_identify_from_file(NULL, &cur), GDIARY_OK);
+    ASSERT_EQ(cur.is_ambiguous, 1);
+
+    /* 2c. Corrupt SFO key_ofs/data_ofs/count -> L186-201 */
+    u8 bad_sfo[128];
+    memset(bad_sfo, 0, sizeof(bad_sfo));
+    bad_sfo[0] = 0x00; bad_sfo[1] = 'P'; bad_sfo[2] = 'S'; bad_sfo[3] = 'F';
+    put_le32(&bad_sfo[4], 0x00000101);
+    put_le32(&bad_sfo[8], 9999); /* key_ofs > size */
+    put_le32(&bad_sfo[12], 80);
+    put_le32(&bad_sfo[16], 1);
+    game_detector_identify_from_memory(bad_sfo, sizeof(bad_sfo), &cur);
+    ASSERT_EQ(cur.is_identified, 0);
+
+    put_le32(&bad_sfo[8], 40);
+    put_le32(&bad_sfo[16], 500); /* count too large */
+    game_detector_identify_from_memory(bad_sfo, sizeof(bad_sfo), &cur);
+    ASSERT_EQ(cur.is_identified, 0);
+
+    /* 3. Direct PBP correlation error paths (L291-319) */
+    u32 crc_out = 0;
+    mock_vfs_write_file("ms0:/tiny.pbp", "TINY", 4);
+    ASSERT_EQ(game_detector_check_pbp_correlation("ms0:/tiny.pbp", "Mod", &crc_out), GDIARY_ERR_CORRUPT);
+
+    u8 bad_magic[40];
+    memset(bad_magic, 0, sizeof(bad_magic));
+    mock_vfs_write_file("ms0:/badmagic.pbp", bad_magic, sizeof(bad_magic));
+    ASSERT_EQ(game_detector_check_pbp_correlation("ms0:/badmagic.pbp", "Mod", &crc_out), GDIARY_ERR_CORRUPT);
+
+    u8 bad_ofs[40];
+    memset(bad_ofs, 0, sizeof(bad_ofs));
+    bad_ofs[0] = 0x00; bad_ofs[1] = 'P'; bad_ofs[2] = 'B'; bad_ofs[3] = 'P';
+    put_le32(&bad_ofs[32], 10); /* elf_ofs < 40 */
+    put_le32(&bad_ofs[36], 20);
+    mock_vfs_write_file("ms0:/badofs.pbp", bad_ofs, sizeof(bad_ofs));
+    ASSERT_EQ(game_detector_check_pbp_correlation("ms0:/badofs.pbp", "Mod", &crc_out), GDIARY_ERR_CORRUPT);
+
+    put_le32(&bad_ofs[32], 40);
+    put_le32(&bad_ofs[36], 200);
+    mock_vfs_write_file("ms0:/eof_elf.pbp", bad_ofs, sizeof(bad_ofs));
+    ASSERT_EQ(game_detector_check_pbp_correlation("ms0:/eof_elf.pbp", "Mod", &crc_out), GDIARY_ERR_CORRUPT);
+
+    /* 4. PBP with sfo_len < 20 (L186-187), get_active_module not found (L279),
+     *    self-exclusion in probe_active_pbp (L434), poll_runtime_change ambiguous (L715) */
+    u8 tiny_sfo_pbp[64];
+    memset(tiny_sfo_pbp, 0, sizeof(tiny_sfo_pbp));
+    tiny_sfo_pbp[0] = 0x00; tiny_sfo_pbp[1] = 'P'; tiny_sfo_pbp[2] = 'B'; tiny_sfo_pbp[3] = 'P';
+    put_le32(&tiny_sfo_pbp[8], 40);
+    put_le32(&tiny_sfo_pbp[12], 50); /* sfo_len = 10 < 20 */
+    put_le32(&tiny_sfo_pbp[16], 50);
+    put_le32(&tiny_sfo_pbp[20], 50);
+    put_le32(&tiny_sfo_pbp[24], 50);
+    put_le32(&tiny_sfo_pbp[28], 50);
+    put_le32(&tiny_sfo_pbp[32], 50);
+    put_le32(&tiny_sfo_pbp[36], 64);
+    mock_vfs_write_file("ms0:/tinysfo.pbp", tiny_sfo_pbp, sizeof(tiny_sfo_pbp));
+    ASSERT_EQ(game_detector_identify_from_file("ms0:/tinysfo.pbp", &cur), GDIARY_ERR_CORRUPT);
+
+    /* Only sceKernelLibrary loaded -> L279 */
+    SceKernelModuleInfo sys_mod;
+    memset(&sys_mod, 0, sizeof(sys_mod));
+    strncpy(sys_mod.name, "sceKernelLibrary", sizeof(sys_mod.name) - 1);
+    sys_mod.text_size = 10000;
+    mock_set_active_modules(&sys_mod, 1);
+    char tmp_name[32];
+    ASSERT_EQ(game_detector_get_active_module(tmp_name, sizeof(tmp_name), NULL, NULL), GDIARY_ERR_NOT_FOUND);
+
+    /* Self-exclusion GameDiaryPPSSPP -> L434 / L279 */
+    strncpy(sys_mod.name, "GameDiaryPPSSPP", sizeof(sys_mod.name) - 1);
+    mock_set_active_modules(&sys_mod, 1);
+    game_detector_probe_active_pbp(&cur);
+
+    /* poll_runtime_change with ambiguous PBPs -> L715 */
+    mock_vfs_reset();
+    strncpy(sys_mod.name, "SharedMod", sizeof(sys_mod.name) - 1);
+    sys_mod.text_size = 500000;
+    mock_set_active_modules(&sys_mod, 1);
+    mock_vfs_write_file("ms0:/PSP/GAME/Amb1/EBOOT.PBP", pbp, sz);
+    mock_vfs_write_file("ms0:/PSP/GAME/Amb2/EBOOT.PBP", pbp2, sz2);
+    memset(&fp, 0, sizeof(fp));
+    memset(&cur, 0, sizeof(cur));
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), GDIARY_ERR_NOT_FOUND);
+    mock_reset_active_modules();
+
+    /* 5. poll_runtime_change: disc0 SFO changed CRC but same game_id (L686-689),
+     *    < 20B SFO (L660), corrupt SFO (L671) */
+    mock_vfs_write_file("disc0:/PSP_GAME/PARAM.SFO", sfo, 150);
+    memset(&fp, 0, sizeof(fp));
+    memset(&cur, 0, sizeof(cur));
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 1);
+    cur = next;
+    /* fp is still uninitialized until caller or 2nd poll; initialize via 2nd poll then alter TITLE byte */
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 0);
+    sfo[97] = 'X';
+    mock_vfs_write_file("disc0:/PSP_GAME/PARAM.SFO", sfo, 150);
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), 0);
+
+    mock_vfs_write_file("disc0:/PSP_GAME/PARAM.SFO", "SHORT", 5);
+    ASSERT_EQ(game_detector_poll_runtime_change(&cur, &fp, &next), GDIARY_ERR_CORRUPT);
+
+    u8 bad_psf[32];
+    memset(bad_psf, 0, sizeof(bad_psf));
+    mock_vfs_write_file("disc0:/PSP_GAME/PARAM.SFO", bad_psf, sizeof(bad_psf));
+    ASSERT_TRUE(game_detector_poll_runtime_change(&cur, &fp, &next) != 1);
+}
+
 void run_game_detector_tests(void) {
     RUN_TEST(test_game_detector_normalize_and_uid);
     RUN_TEST(test_game_detector_parse_memory);
@@ -755,4 +965,6 @@ void run_game_detector_tests(void) {
     RUN_TEST(test_game_detector_scenario_13_kernel_module_self_exclusion);
     RUN_TEST(test_game_detector_scenario_14_same_binary_distinct_sfo_ambiguity);
     RUN_TEST(test_game_detector_scenario_15_identical_binaries_prefers_ms0_path);
+    RUN_TEST(test_game_detector_corrupt_pbp_sfo_and_elf_fallback);
+    RUN_TEST(test_game_detector_fingerprint_cache_paths);
 }

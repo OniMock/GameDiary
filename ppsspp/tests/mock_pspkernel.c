@@ -21,6 +21,7 @@ typedef struct {
     size_t size;
     size_t capacity;
     ScePspDateTime mtime;
+    int mtime_pinned;
     int is_used;
 } VfsFile;
 
@@ -44,10 +45,13 @@ static VfsDir  s_dirs[MAX_VFS_DIRS];
 static int    s_fail_open = 0;
 static int    s_fail_open_skip = 0;
 static int    s_fail_read = 0;
+static int    s_fail_read_skip = 0;
 static int    s_fail_write = 0;
 static int    s_fail_write_skip = 0;
+static int    s_fail_close = 0;
 static size_t s_write_limit = 0;
 static int    s_fail_sync = 0;
+static int    s_fail_sync_skip = 0;
 static int    s_fail_rename = 0;
 static int    s_fail_remove = 0;
 static int    s_fail_getstat = 0;
@@ -58,6 +62,10 @@ static int    s_fail_lseek = 0;
 static int    s_fail_malloc = 0;
 static int    s_fail_malloc_skip = 0;
 static u64    s_simulated_tick = 1000000ULL;
+static u32    s_mock_buttons = 0;
+static void  *s_mock_fb = NULL;
+static int    s_mock_fb_width = 512;
+static int    s_mock_fb_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
 
 void mock_vfs_reset(void) {
     for (int i = 0; i < MAX_VFS_FILES; i++) {
@@ -66,6 +74,7 @@ void mock_vfs_reset(void) {
             s_files[i].data = NULL;
         }
         s_files[i].is_used = 0;
+        s_files[i].mtime_pinned = 0;
         s_files[i].size = 0;
         s_files[i].capacity = 0;
         s_files[i].path[0] = '\0';
@@ -79,10 +88,13 @@ void mock_vfs_reset(void) {
     s_fail_open = 0;
     s_fail_open_skip = 0;
     s_fail_read = 0;
+    s_fail_read_skip = 0;
     s_fail_write = 0;
     s_fail_write_skip = 0;
+    s_fail_close = 0;
     s_write_limit = 0;
     s_fail_sync = 0;
+    s_fail_sync_skip = 0;
     s_fail_rename = 0;
     s_fail_remove = 0;
     s_fail_getstat = 0;
@@ -95,6 +107,10 @@ void mock_vfs_reset(void) {
     s_simulated_tick = 1000000ULL;
     mock_reset_active_modules();
     mock_thread_evf_reset();
+    s_mock_buttons = 0;
+    s_mock_fb = NULL;
+    s_mock_fb_width = 512;
+    s_mock_fb_format = PSP_DISPLAY_PIXEL_FORMAT_8888;
 }
 
 static int find_file(const char *path) {
@@ -172,8 +188,10 @@ size_t mock_vfs_get_file_size(const char *path) {
 void mock_set_fail_open(int fail) { s_fail_open = fail; }
 void mock_set_fail_read(int count) { s_fail_read = count; }
 void mock_set_fail_write(int count) { s_fail_write = count; }
+void mock_set_fail_close(int count) { s_fail_close = count; }
 void mock_set_write_limit(size_t limit) { s_write_limit = limit; }
-void mock_set_fail_sync(int count) { s_fail_sync = count; }
+void mock_set_fail_sync(int count) { s_fail_sync = count; s_fail_sync_skip = 0; }
+void mock_set_fail_sync_skip(int skip, int count) { s_fail_sync_skip = skip; s_fail_sync = count; }
 void mock_set_fail_rename(int fail) { s_fail_rename = fail; }
 void mock_set_fail_remove(int fail) { s_fail_remove = fail; }
 void mock_set_fail_getstat(int fail) { s_fail_getstat = fail; }
@@ -189,6 +207,7 @@ void mock_set_simulated_mtime(const char *path, u16 year, u8 month, u8 day, u8 h
         s_files[idx].mtime.hour = hour;
         s_files[idx].mtime.minute = minute;
         s_files[idx].mtime.second = second;
+        s_files[idx].mtime_pinned = 1;
     }
 }
 
@@ -233,13 +252,19 @@ int sceIoClose(SceUID fd) {
         return -1;
     }
     s_fds[idx].is_open = 0;
+    if (s_fail_close > 0) {
+        s_fail_close--;
+        return -1;
+    }
     return 0;
 }
 
 int sceIoRead(SceUID fd, void *data, SceSize size) {
     int idx = (int)fd - 1;
     if (idx < 0 || idx >= MAX_VFS_FDS || !s_fds[idx].is_open) return -1;
-    if (s_fail_read > 0) {
+    if (s_fail_read_skip > 0) {
+        s_fail_read_skip--;
+    } else if (s_fail_read > 0) {
         s_fail_read--;
         return -1;
     }
@@ -291,6 +316,17 @@ int sceIoWrite(SceUID fd, const void *data, SceSize size) {
     s_fds[idx].offset += actual_size;
     if ((size_t)s_fds[idx].offset > s_files[f_idx].size) {
         s_files[f_idx].size = (size_t)s_fds[idx].offset;
+    }
+    if (!s_files[f_idx].mtime_pinned) {
+        u64 secs = s_simulated_tick / 1000000ULL;
+        u64 total_secs = 22ULL * 3600ULL + secs;
+        s_files[f_idx].mtime.year        = 2026;
+        s_files[f_idx].mtime.month       = 11;
+        s_files[f_idx].mtime.day         = (u16)(18 + (total_secs / 86400ULL));
+        s_files[f_idx].mtime.hour        = (u16)((total_secs / 3600ULL) % 24ULL);
+        s_files[f_idx].mtime.minute      = (u16)((total_secs / 60ULL) % 60ULL);
+        s_files[f_idx].mtime.second      = (u16)(total_secs % 60ULL);
+        s_files[f_idx].mtime.microsecond = (u32)(s_simulated_tick % 1000000ULL);
     }
     return (int)actual_size;
 }
@@ -359,6 +395,10 @@ int sceIoRename(const char *oldname, const char *newname) {
 int sceIoSync(const char *dev, unsigned int flag) {
     (void)dev;
     (void)flag;
+    if (s_fail_sync_skip > 0) {
+        s_fail_sync_skip--;
+        return 0;
+    }
     if (s_fail_sync > 0) {
         s_fail_sync--;
         return -1;
@@ -506,6 +546,11 @@ void mock_set_fail_write_skip(int skip, int count) {
     s_fail_write = count;
 }
 
+void mock_set_fail_read_skip(int skip, int count) {
+    s_fail_read_skip = skip;
+    s_fail_read = count;
+}
+
 void mock_set_fail_lseek(int count) {
     s_fail_lseek = count;
 }
@@ -538,6 +583,32 @@ int sceRtcGetCurrentTick(u64 *tick) {
     if (!tick) return -1;
     *tick = s_simulated_tick;
     return 0;
+}
+
+static int s_mock_tz_offset_s = 0;
+static u64 s_mock_dst_threshold_tick = 0;
+static int s_mock_dst_post_offset_s = 0;
+
+void mock_set_tz_offset_s(int offset_s) {
+    s_mock_tz_offset_s = offset_s;
+    s_mock_dst_threshold_tick = 0;
+    s_mock_dst_post_offset_s = offset_s;
+}
+
+void mock_set_dst_rule(u64 threshold_local_tick, int post_offset_s) {
+    s_mock_dst_threshold_tick = threshold_local_tick;
+    s_mock_dst_post_offset_s = post_offset_s;
+}
+
+int mock_tz_get_offset_for_local_tick(u64 local_tick) {
+    if (s_mock_dst_threshold_tick > 0 && local_tick >= s_mock_dst_threshold_tick) {
+        return s_mock_dst_post_offset_s;
+    }
+    return s_mock_tz_offset_s;
+}
+
+int mock_tz_get_current_offset_s(void) {
+    return s_mock_tz_offset_s;
 }
 
 #define MAX_MOCK_MODULES 16
@@ -835,5 +906,219 @@ int sceKernelReferThreadStatus(SceUID thid, SceKernelThreadInfo *info) {
         info->status = PSP_THREAD_READY;
     }
     info->exitStatus = s_threads[idx].exit_status;
+    return 0;
+}
+
+void mock_ctrl_set_buttons(u32 buttons) {
+    s_mock_buttons = buttons;
+}
+
+int sceCtrlPeekBufferPositive(SceCtrlData *pad_data, int count) {
+    if (!pad_data || count <= 0) return -1;
+    pad_data->Buttons = s_mock_buttons;
+    pad_data->Lx = 128;
+    pad_data->Ly = 128;
+    pad_data->TimeStamp = 0;
+    return count;
+}
+
+void mock_display_set_framebuf(void *topaddr, int bufferwidth, int pixelformat) {
+    s_mock_fb = topaddr;
+    s_mock_fb_width = bufferwidth;
+    s_mock_fb_format = pixelformat;
+}
+
+int sceDisplayGetFrameBuf(void **topaddr, int *bufferwidth, int *pixelformat, int sync) {
+    (void)sync;
+    if (topaddr) *topaddr = s_mock_fb;
+    if (bufferwidth) *bufferwidth = s_mock_fb_width;
+    if (pixelformat) *pixelformat = s_mock_fb_format;
+    return 0;
+}
+
+int sceDisplayWaitVblankStart(void) {
+    return 0;
+}
+
+/* Mock GE Implementation */
+static int s_mock_ge_draw_sync_res = 0;
+static int s_mock_ge_save_ctx_res = 0;
+static int s_mock_ge_enqueue_res = 1;
+static int s_mock_ge_list_sync_res = 0;
+static int s_mock_ge_dequeue_res = 0;
+static int s_mock_ge_restore_ctx_res = 0;
+
+static int s_mock_ge_save_ctx_calls = 0;
+static int s_mock_ge_restore_ctx_calls = 0;
+static int s_mock_ge_enqueue_calls = 0;
+static int s_mock_ge_dequeue_calls = 0;
+static int s_mock_ge_list_sync_calls = 0;
+static int s_mock_ge_draw_sync_calls = 0;
+
+static PspGeListArgs s_mock_ge_last_list_args;
+static int s_mock_ge_has_last_list_args = 0;
+
+void mock_ge_reset(void) {
+    s_mock_ge_draw_sync_res = 0;
+    s_mock_ge_save_ctx_res = 0;
+    s_mock_ge_enqueue_res = 1;
+    s_mock_ge_list_sync_res = 0;
+    s_mock_ge_dequeue_res = 0;
+    s_mock_ge_restore_ctx_res = 0;
+
+    s_mock_ge_save_ctx_calls = 0;
+    s_mock_ge_restore_ctx_calls = 0;
+    s_mock_ge_enqueue_calls = 0;
+    s_mock_ge_dequeue_calls = 0;
+    s_mock_ge_list_sync_calls = 0;
+    s_mock_ge_draw_sync_calls = 0;
+
+    memset(&s_mock_ge_last_list_args, 0, sizeof(s_mock_ge_last_list_args));
+    s_mock_ge_has_last_list_args = 0;
+}
+
+void mock_ge_set_draw_sync_result(int res) { s_mock_ge_draw_sync_res = res; }
+void mock_ge_set_save_context_result(int res) { s_mock_ge_save_ctx_res = res; }
+void mock_ge_set_enqueue_result(int dlid) { s_mock_ge_enqueue_res = dlid; }
+void mock_ge_set_list_sync_result(int res) { s_mock_ge_list_sync_res = res; }
+void mock_ge_set_dequeue_result(int res) { s_mock_ge_dequeue_res = res; }
+void mock_ge_set_restore_context_result(int res) { s_mock_ge_restore_ctx_res = res; }
+
+int  mock_ge_get_save_context_calls(void) { return s_mock_ge_save_ctx_calls; }
+int  mock_ge_get_restore_context_calls(void) { return s_mock_ge_restore_ctx_calls; }
+int  mock_ge_get_enqueue_calls(void) { return s_mock_ge_enqueue_calls; }
+int  mock_ge_get_dequeue_calls(void) { return s_mock_ge_dequeue_calls; }
+int  mock_ge_get_list_sync_calls(void) { return s_mock_ge_list_sync_calls; }
+int  mock_ge_get_draw_sync_calls(void) { return s_mock_ge_draw_sync_calls; }
+
+const PspGeListArgs *mock_ge_get_last_list_args(void) {
+    return s_mock_ge_has_last_list_args ? &s_mock_ge_last_list_args : NULL;
+}
+
+int sceGeSaveContext(PspGeContext *context) {
+    (void)context;
+    s_mock_ge_save_ctx_calls++;
+    return s_mock_ge_save_ctx_res;
+}
+
+int sceGeRestoreContext(PspGeContext *context) {
+    (void)context;
+    s_mock_ge_restore_ctx_calls++;
+    return s_mock_ge_restore_ctx_res;
+}
+
+int sceGeListEnQueue(const void *list, void *stall, int cbid, PspGeListArgs *arg) {
+    (void)list; (void)stall; (void)cbid;
+    if (arg) {
+        s_mock_ge_last_list_args = *arg;
+        s_mock_ge_has_last_list_args = 1;
+    } else {
+        s_mock_ge_has_last_list_args = 0;
+    }
+    s_mock_ge_enqueue_calls++;
+    return s_mock_ge_enqueue_res;
+}
+
+int sceGeListSync(int dlid, int mode) {
+    (void)dlid; (void)mode;
+    s_mock_ge_list_sync_calls++;
+    return s_mock_ge_list_sync_res;
+}
+
+int sceGeDrawSync(int mode) {
+    (void)mode;
+    s_mock_ge_draw_sync_calls++;
+    return s_mock_ge_draw_sync_res;
+}
+
+int sceGeListDeQueue(int dlid) {
+    (void)dlid;
+    s_mock_ge_dequeue_calls++;
+    return s_mock_ge_dequeue_res;
+}
+
+/* Mock Semaphore Implementation */
+#define MAX_MOCK_SEMAS 8
+static int s_mock_sema_used[MAX_MOCK_SEMAS];
+static int s_mock_sema_count[MAX_MOCK_SEMAS];
+static int s_mock_sema_max[MAX_MOCK_SEMAS];
+static int s_mock_sema_fail_create = 0;
+static int s_mock_sema_force_busy = 0;
+static int s_mock_sema_delete_count = 0;
+
+void mock_sema_reset(void) {
+    memset(s_mock_sema_used, 0, sizeof(s_mock_sema_used));
+    memset(s_mock_sema_count, 0, sizeof(s_mock_sema_count));
+    memset(s_mock_sema_max, 0, sizeof(s_mock_sema_max));
+    s_mock_sema_fail_create = 0;
+    s_mock_sema_force_busy = 0;
+    s_mock_sema_delete_count = 0;
+}
+
+void mock_sema_set_fail_create(int fail) {
+    s_mock_sema_fail_create = fail ? 1 : 0;
+}
+
+void mock_sema_force_busy(int busy) {
+    s_mock_sema_force_busy = busy ? 1 : 0;
+}
+
+int mock_sema_get_delete_count(void) {
+    return s_mock_sema_delete_count;
+}
+
+SceUID sceKernelCreateSema(const char *name, SceUInt attr, int initVal, int maxVal, void *option) {
+    (void)name; (void)attr; (void)option;
+    if (s_mock_sema_fail_create) {
+        return -1;
+    }
+    for (int i = 0; i < MAX_MOCK_SEMAS; i++) {
+        if (!s_mock_sema_used[i]) {
+            s_mock_sema_used[i] = 1;
+            s_mock_sema_count[i] = initVal;
+            s_mock_sema_max[i] = (maxVal > 0) ? maxVal : 1;
+            return (SceUID)(i + 1);
+        }
+    }
+    return -1;
+}
+
+int sceKernelDeleteSema(SceUID semaid) {
+    int idx = (int)semaid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_SEMAS || !s_mock_sema_used[idx]) {
+        return -1;
+    }
+    s_mock_sema_used[idx] = 0;
+    s_mock_sema_count[idx] = 0;
+    s_mock_sema_delete_count++;
+    return 0;
+}
+
+int sceKernelWaitSema(SceUID semaid, int signal, SceUInt *timeout) {
+    (void)timeout;
+    return sceKernelPollSema(semaid, signal);
+}
+
+int sceKernelPollSema(SceUID semaid, int signal) {
+    int idx = (int)semaid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_SEMAS || !s_mock_sema_used[idx] || signal <= 0) {
+        return -1;
+    }
+    if (s_mock_sema_force_busy || s_mock_sema_count[idx] < signal) {
+        return SCE_KERNEL_ERROR_WAIT_TIMEOUT;
+    }
+    s_mock_sema_count[idx] -= signal;
+    return 0;
+}
+
+int sceKernelSignalSema(SceUID semaid, int signal) {
+    int idx = (int)semaid - 1;
+    if (idx < 0 || idx >= MAX_MOCK_SEMAS || !s_mock_sema_used[idx] || signal <= 0) {
+        return -1;
+    }
+    s_mock_sema_count[idx] += signal;
+    if (s_mock_sema_count[idx] > s_mock_sema_max[idx]) {
+        s_mock_sema_count[idx] = s_mock_sema_max[idx];
+    }
     return 0;
 }
