@@ -80,3 +80,4 @@ tmp/
 __pycache__/
 
 docs
+/ppsspp/docs/
