@@ -27,6 +27,29 @@ static int is_valid_png_file(const char *path) {
     return (memcmp(header, PNG_MAGIC, 8) == 0);
 }
 
+static int try_copy_sidecar(const char *file_path, const char *sidecar_name, const char *dest_path) {
+    const char *last_slash = strrchr(file_path, '/');
+    if (!last_slash) return 0;
+
+    size_t dir_len = (size_t)(last_slash - file_path) + 1U;
+    size_t name_len = strlen(sidecar_name);
+    char sidecar_path[256];
+    if (dir_len >= sizeof(sidecar_path) || name_len >= sizeof(sidecar_path) - dir_len) {
+        return 0;
+    }
+
+    int written = snprintf(sidecar_path, sizeof(sidecar_path), "%.*s%s", (int)dir_len, file_path, sidecar_name);
+    if (written < 0 || (size_t)written >= sizeof(sidecar_path)) {
+        return 0;
+    }
+
+    if (utils_copy_file(sidecar_path, dest_path) == 0 && is_valid_png_file(dest_path)) {
+        return 1;
+    }
+    sceIoRemove(dest_path);
+    return 0;
+}
+
 int ppsspp_capture_icon(const char *game_id, u8 category, const char *icons_dir, const char *file_path) {
     if (!game_id || game_id[0] == '\0' || !icons_dir) {
         return -1;
@@ -82,23 +105,9 @@ int ppsspp_capture_icon(const char *game_id, u8 category, const char *icons_dir,
         } else {
             sceIoRemove(dest_path);
 
-            char sidecar_path[256];
-            strncpy(sidecar_path, file_path, sizeof(sidecar_path) - 1);
-            sidecar_path[sizeof(sidecar_path) - 1] = '\0';
-            char *last_slash = strrchr(sidecar_path, '/');
-            if (last_slash) {
-                strcpy(last_slash + 1, "ICON0.PNG");
-                if (utils_copy_file(sidecar_path, dest_path) == 0 && is_valid_png_file(dest_path)) {
-                    captured = 1;
-                } else {
-                    sceIoRemove(dest_path);
-                    strcpy(last_slash + 1, "icon0.png");
-                    if (utils_copy_file(sidecar_path, dest_path) == 0 && is_valid_png_file(dest_path)) {
-                        captured = 1;
-                    } else {
-                        sceIoRemove(dest_path);
-                    }
-                }
+            if (try_copy_sidecar(file_path, "ICON0.PNG", dest_path) ||
+                try_copy_sidecar(file_path, "icon0.png", dest_path)) {
+                captured = 1;
             }
         }
     }

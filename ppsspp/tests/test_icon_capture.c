@@ -87,8 +87,69 @@ TEST_CASE(test_icon_capture_invalid_args_and_sidecars) {
     ASSERT_EQ((size_t)mock_vfs_get_file_size("ms0:/PSP/COMMON/GameDiary/icons/HB00003.png"), sizeof(DUMMY_PNG));
 }
 
+static void build_dir_path_of_len(char *buf, size_t total_dir_len, const char *leaf) {
+    const char *prefix = "ms0:/";
+    size_t plen = strlen(prefix);
+    memcpy(buf, prefix, plen);
+    for (size_t i = plen; i < total_dir_len - 1U; i++) {
+        buf[i] = ((i % 20U) == 19U) ? '/' : 'a';
+    }
+    buf[total_dir_len - 1U] = '/';
+    strcpy(buf + total_dir_len, leaf);
+}
+
+TEST_CASE(test_icon_capture_sidecar_boundaries) {
+    mock_vfs_reset();
+    const char *icons_dir = "ms0:/PSP/COMMON/GameDiary/icons";
+
+    /* 1. Empty path and path without '/' separator */
+    ASSERT_EQ(ppsspp_capture_icon("HB10001", CAT_HOMEBREW, icons_dir, ""), -1);
+    ASSERT_EQ(ppsspp_capture_icon("HB10002", CAT_HOMEBREW, icons_dir, "EBOOT.PBP"), -1);
+
+    /* 2. Corrupt uppercase ICON0.PNG falls back to valid lowercase icon0.png */
+    mock_vfs_write_file("ms0:/PSP/GAME/HB_CASE/EBOOT.PBP", "NOTPBP", 6);
+    mock_vfs_write_file("ms0:/PSP/GAME/HB_CASE/ICON0.PNG", "CORRUPT", 7);
+    mock_vfs_write_file("ms0:/PSP/GAME/HB_CASE/icon0.png", DUMMY_PNG, sizeof(DUMMY_PNG));
+    ASSERT_EQ(ppsspp_capture_icon("HB10003", CAT_HOMEBREW, icons_dir, "ms0:/PSP/GAME/HB_CASE/EBOOT.PBP"), 0);
+    ASSERT_TRUE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/icons/HB10003.png"));
+
+    /* 3. Near limit: dir_len = 245 (+ 9 = 254 < 256) */
+    char p_near[300];
+    char s_near[300];
+    build_dir_path_of_len(p_near, 245U, "EBOOT.PBP");
+    build_dir_path_of_len(s_near, 245U, "ICON0.PNG");
+    mock_vfs_write_file(s_near, DUMMY_PNG, sizeof(DUMMY_PNG));
+    ASSERT_EQ(ppsspp_capture_icon("HB10004", CAT_HOMEBREW, icons_dir, p_near), 0);
+    ASSERT_TRUE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/icons/HB10004.png"));
+
+    /* 4. Exact limit: dir_len = 246 (+ 9 = 255 < 256, 255 chars + NUL) */
+    char p_exact[300];
+    char s_exact[300];
+    build_dir_path_of_len(p_exact, 246U, "EBOOT.PBP");
+    build_dir_path_of_len(s_exact, 246U, "icon0.png");
+    mock_vfs_write_file(s_exact, DUMMY_PNG, sizeof(DUMMY_PNG));
+    ASSERT_EQ(ppsspp_capture_icon("HB10005", CAT_HOMEBREW, icons_dir, p_exact), 0);
+    ASSERT_TRUE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/icons/HB10005.png"));
+
+    /* 5. Above limit: dir_len = 247 (+ 9 = 256 >= 256) -> rejected safely, no overflow, no truncation */
+    char p_over[320];
+    char s_over[320];
+    build_dir_path_of_len(p_over, 247U, "EBOOT.PBP");
+    build_dir_path_of_len(s_over, 247U, "ICON0.PNG");
+    mock_vfs_write_file(s_over, DUMMY_PNG, sizeof(DUMMY_PNG));
+    ASSERT_EQ(ppsspp_capture_icon("HB10006", CAT_HOMEBREW, icons_dir, p_over), -1);
+    ASSERT_FALSE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/icons/HB10006.png"));
+
+    /* 6. Well above limit (dir_len = 280): must not silently truncate to an ancestor '/' */
+    char p_far[320];
+    build_dir_path_of_len(p_far, 280U, "EBOOT.PBP");
+    ASSERT_EQ(ppsspp_capture_icon("HB10007", CAT_HOMEBREW, icons_dir, p_far), -1);
+    ASSERT_FALSE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/icons/HB10007.png"));
+}
+
 void run_icon_capture_tests(void) {
     RUN_TEST(test_icon_capture_from_disc0);
     RUN_TEST(test_icon_capture_missing_and_corrupt);
     RUN_TEST(test_icon_capture_invalid_args_and_sidecars);
+    RUN_TEST(test_icon_capture_sidecar_boundaries);
 }
