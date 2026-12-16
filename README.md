@@ -231,8 +231,8 @@ Ensure you have the latest release downloaded from the [Releases](https://github
 GameDiary features an all-in-one release package specifically designed for PPSSPP: `GameDiaryPPSSPP.zip`. It bundles both the dedicated background tracking plugin (`GameDiaryPPSSPP.prx`) and the visualizer app (`EBOOT.PBP`).
 
 1. Download `GameDiaryPPSSPP.zip` from the [Releases](https://github.com/OniMock/GameDiary/releases) page.
-2. Locate your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP home directory).
-3. Extract `GameDiaryPPSSPP.zip` directly into your Memory Stick directory.
+2. Locate your PPSSPP Memory Stick root directory (e.g., `Documents/PPSSPP/` on Windows, or the parent directory of `PSP/` in your PPSSPP home directory).
+3. Extract `GameDiaryPPSSPP.zip` directly into that root directory.
    - This automatically installs:
      - Plugin: `PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx` (and `plugin.ini`)
      - App: `PSP/GAME/GameDiary/EBOOT.PBP`
@@ -243,6 +243,12 @@ GameDiary features an all-in-one release package specifically designed for PPSSP
      ```
    - (Optional) You can also enable or inspect plugins directly in PPSSPP under **Settings > Tools > Developer Tools > Load custom plugins**.
 5. Launch **GameDiary** from PPSSPP's homebrew list to view your playtime statistics and charts anytime!
+
+**Compatibility & Known Limitations (PPSSPP):**
+- Validated on **PPSSPP v1.20.4** (Windows x64 and Android 16 AVD). Physical Android hardware (`100%` speed, Turbo `>200%`, and GE/VRAM open-world rendering) has not been tested on a physical device yet.
+- On Android, filesystem `st_mtime` has `1s` resolution, and hotkey polling (`L+R+SELECT` held for 2s) can miss holds below `0.20x` emulation speed.
+- On Windows, host paths exceeding `MAX_PATH` (`260` characters) prevent PPSSPP from opening games or sidecar `ICON0.PNG` files.
+- Closing PPSSPP abruptly via `WM_CLOSE` discards any `< 30s` unflushed tail slice to keep the journal crash-safe.
 
 ---
 
@@ -398,10 +404,11 @@ GameDiary provides first-class support for the [PPSSPP](https://www.ppsspp.org/)
   cd ppsspp
   make clean && make
   ```
-- **PPSSPP Automated Test Suite**: 140 unit and regression tests verifying cooperative shutdown, non-allocating streaming I/O, CRC consistency, and boot recovery:
+- **PPSSPP Automated Test & Coverage Suite**: 262 C99 unit/integration tests, 145 PoC validation tests (`ppsspp/tests/test_poc_validation.py`), and 18 coverage gate tests (`ppsspp/tests/test_check_ppsspp_coverage.py`), verifying cooperative shutdown, non-allocating streaming I/O, CRC32 consistency, OSD rendering, and boot recovery:
   ```bash
-  cd ppsspp/tests
-  make clean && make && ./test_runner
+  python3 ppsspp/tests/test_poc_validation.py
+  cd ppsspp/tests && sh run_coverage.sh
+  cd ../.. && python3 .github/scripts/check_ppsspp_coverage.py --min-line 98.0 --min-func 100.0 --min-branch 75.0
   ```
 
 ### Automated Testing & Code Coverage
@@ -409,7 +416,7 @@ GameDiary provides first-class support for the [PPSSPP](https://www.ppsspp.org/)
 GameDiary features a comprehensive automated test suite capable of running on any standard PC (Linux, macOS, Windows) or CI environment without requiring physical PSP hardware.
 
 - **PSP SDK Mock Harness**: Intercepts and simulates Sony PSP SDK kernel/user APIs (`sceIo*`, `sceKernel*`, `sceCtrl*`, `sceDisplay*`, `scePower*`), redirecting filesystem I/O to a safe sandboxed directory.
-- **Continuous Coverage**: 91 unit and integration tests continuously monitored via [Codecov](https://codecov.io/gh/OniMock/GameDiary), rigorously verifying database schemas, endianness, time tracking & sleep heuristics, SFO parsing, internationalization tables, backup/restore pipelines, and crash recovery.
+- **Continuous Coverage**: 118 unit and integration tests continuously monitored via [Codecov](https://codecov.io/gh/OniMock/GameDiary), alongside i18n key parity checks (`python3 .github/scripts/check_lang_keys.py`), verifying database schemas, endianness, time tracking & sleep heuristics, SFO parsing, backup/restore pipelines, and crash recovery.
 
 #### Run Tests Locally
 
@@ -431,6 +438,16 @@ cd tests/build && gcov -n src/common/*.o src/plugin/*.o src/app/**/*.o
 docker run --rm -v "${PWD}:/workspace" -w /workspace alpine:latest sh -c \
   "apk add build-base python3 && make -f tests/Makefile test"
 ```
+
+### CI & Release Process
+
+Three GitHub Actions workflows handle validation, builds, and releases:
+
+- **`.github/workflows/ppsspp.yml` (`Build GameDiary PPSSPP Plugin`)**: Runs in `pspdev/pspdev:latest` on `push`/`pull_request` to `main`/`master` (under `ppsspp/**`) or via `workflow_dispatch`. Executes `test_poc_validation.py`, `ppsspp/tests/run_coverage.sh`, enforces the two-tier Coverage Quality Gate (`check_ppsspp_coverage.py --min-line 98.0 --min-func 100.0 --min-branch 75.0`), builds `ppsspp/GameDiaryPPSSPP.prx` from source (`make -C ppsspp`), and uploads `GameDiaryPPSSPP-Plugin` (`GameDiaryPPSSPP.zip` containing `GameDiaryPPSSPP.prx` and `plugin.ini`).
+- **`.github/workflows/test.yml` (`Automated Tests & Coverage`)**: Validates `check_lang_keys.py`, runs `make -f tests/Makefile test`, captures `lcov` coverage (`coverage_filtered.info`), and uploads `coverage-report`.
+- **`.github/workflows/build.yml` (`Build GameDiary PSP`)**: Runs `check_lang_keys.py`, `tests/Makefile`, builds the PSP standard/debug binaries plus `make ppsspp`, and uploads `GameDiary`, `GameDiaryDebug`, and `GameDiaryPPSSPP` (`GameDiaryPPSSPP.prx`, `plugin.ini`, `EBOOT.PBP`). On `push` to `main`/`master`, if the tag `v<VERSION>` (from line 1 of `VERSION`, with codename on line 2) does not exist yet, it generates `version.json`, prepends `CHANGELOG.md` via `git-cliff`, and publishes the GitHub Release from `.github/release_body.md`.
+
+Before cutting a new release, verify that `VERSION` is updated, `check_lang_keys.py` passes, `tests/Makefile` (`118/118`), `test_poc_validation.py` (`145/145`), `ppsspp/tests/run_coverage.sh` (`262/262`), and `check_ppsspp_coverage.py` all pass, and `make -C ppsspp` compiles cleanly.
 
 ---
 

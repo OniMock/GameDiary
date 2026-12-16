@@ -92,7 +92,7 @@ PSP/
 
 `GameDiaryPPSSPP.zip` comes pre-packaged with both the dedicated tracking plugin and the viewer application.
 
-1. Extract `GameDiaryPPSSPP.zip` into your PPSSPP Memory Stick directory (e.g., `Documents/PPSSPP/PSP/` on Windows, or `PSP/` in your PPSSPP data directory).
+1. Extract `GameDiaryPPSSPP.zip` into your PPSSPP Memory Stick root directory (e.g., `Documents/PPSSPP/` on Windows, or the parent directory of `PSP/` in your PPSSPP data directory).
    - This automatically places:
      - Plugin: `PSP/PLUGINS/GameDiaryPPSSPP/GameDiaryPPSSPP.prx`
      - App: `PSP/GAME/GameDiary/EBOOT.PBP`
