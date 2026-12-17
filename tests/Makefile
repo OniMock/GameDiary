@@ -53,6 +53,7 @@ SRCS = \
 	src/common/utils.c \
 	src/common/sfo_parser.c \
 	src/common/storage.c \
+	src/common/db_tx_recovery.c \
 	src/common/psp_hardware.c \
 	src/common/debug.c \
 	src/plugin/apitype.c \

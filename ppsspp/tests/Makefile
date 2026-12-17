@@ -23,6 +23,7 @@ SRCS = ../src/journal_serialization.c \
        ../src/main.c \
        ../../src/common/storage.c \
        ../../src/common/utils.c \
+       ../../src/common/db_tx_recovery.c \
        mock_pspkernel.c \
        test_serialization.c \
        test_clock_filter.c \
@@ -44,6 +45,7 @@ SRCS = ../src/journal_serialization.c \
        test_osd_notification.c \
        test_tracker_toggle.c \
        test_clock_integration.c \
+       test_import_persistence.c \
        test_runner.c
 
 OBJS = $(SRCS:.c=.o)

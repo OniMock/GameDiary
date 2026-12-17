@@ -1426,6 +1426,46 @@ TEST_CASE(test_main_testing_accessors_and_reconcile) {
     ASSERT_EQ(rec_res, 1 /* tracking ON by default */);
 }
 
+TEST_CASE(test_tracker_thread_entry_recovery_failure_enters_safe_dormant) {
+    mock_vfs_reset();
+    mock_thread_evf_reset();
+
+    /* Stage a real tracked game (not GameDiary self-excluded) */
+    stage_mock_game("ULUS10160", "GTA Vice City Stories");
+
+    /* Stage ambiguous corrupt import.commit + custom games.dat so boot recovery returns RECOVERY_FAILED */
+    const char *orig_games = "PRESERVED_GAMES_DAT_BYTES";
+    mock_vfs_write_file("ms0:/PSP/COMMON/GameDiary/db/games.dat", orig_games, strlen(orig_games));
+    mock_vfs_write_file("ms0:/PSP/COMMON/GameDiary/db/import.commit", "CORRUPT_COMMIT_PAYLOAD", 22);
+
+    ASSERT_EQ(module_start(0, NULL), 0);
+    SceUID evid = main_test_get_evid();
+    ASSERT_TRUE(evid > 0);
+
+    /* Signal stop event so SAFE_DORMANT idle loop exits cleanly after entering SAFE_DORMANT */
+    sceKernelSetEventFlag(evid, 1);
+
+    int worker_ret = main_test_tracker_thread_entry(0, NULL);
+    ASSERT_EQ(worker_ret, 0);
+
+    /* Verify SAFE_DORMANT state & error cause propagated */
+    ASSERT_EQ(main_test_get_error_cause(), 2 /* TRACKER_ERR_CAUSE_STORAGE_IO */);
+
+    /* Verify tracker did NOT attach game, open journals, run consolidation, or overwrite DB */
+    ASSERT_FALSE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/db/journals/jrn_ULUS10160.dat"));
+    ASSERT_FALSE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/db/consolidation.manifest"));
+    ASSERT_TRUE(mock_vfs_file_exists("ms0:/PSP/COMMON/GameDiary/db/import.commit"));
+
+    char gbuf[64];
+    memset(gbuf, 0, sizeof(gbuf));
+    size_t gsz = 0;
+    ASSERT_EQ(mock_vfs_read_file("ms0:/PSP/COMMON/GameDiary/db/games.dat", gbuf, sizeof(gbuf) - 1, &gsz), 0);
+    ASSERT_EQ(gsz, strlen(orig_games));
+    ASSERT_STR_EQ(gbuf, orig_games);
+
+    ASSERT_EQ(module_stop(0, NULL), 0);
+}
+
 void run_module_lifecycle_tests(void) {
     RUN_TEST(test_shutdown_while_worker_waiting_normal_interval);
     RUN_TEST(test_shutdown_while_worker_executes_tick);
@@ -1472,4 +1512,5 @@ void run_module_lifecycle_tests(void) {
     RUN_TEST(test_host_sequence_cpu_shutdown_frees_stack_before_io_sync_triggers_uaf);
     RUN_TEST(test_gamediary_self_exclusion_skips_recovery);
     RUN_TEST(test_main_testing_accessors_and_reconcile);
+    RUN_TEST(test_tracker_thread_entry_recovery_failure_enters_safe_dormant);
 }

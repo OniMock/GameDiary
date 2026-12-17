@@ -33,6 +33,17 @@
 #define PLUGIN_DAT "plugin.dat"
 #define TRACKER_DAT "tracker.dat"
 
+// Transactional import control and staging files
+#define GAMES_IMPORT_TMP     "games.import.tmp"
+#define SESSIONS_IMPORT_TMP  "sessions.import.tmp"
+#define GAMES_PREIMPORT_BAK  "games.preimport.bak"
+#define SESSIONS_PREIMPORT_BAK "sessions.preimport.bak"
+#define IMPORT_INTENT_FILE   "import.intent"
+#define IMPORT_COMMIT_FILE   "import.commit"
+#define IMPORT_INTENT_MAGIC  0x494D5054U /* "IMPT" */
+#define IMPORT_INTENT_SIZE   64U
+#define IMPORT_INTENT_VER    1U
+
 /**
  * @brief Game entry structure.
  */

@@ -9,11 +9,11 @@
 #include "clock_provider.h"
 #include <string.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <time.h>
 
-#define MAX_CONSOLIDATION_GAMES    256
-#define MAX_CONSOLIDATION_SESSIONS 4096
+#define CONSOLIDATOR_GAME_CHUNK_ENTRIES 16U /* 16 * 96 = 1536 bytes */
+#define CONSOLIDATOR_SESS_CHUNK_ENTRIES 64U /* 64 * 12 = 768 bytes */
+#define CONSOLIDATOR_BATCH_IDS_MAX      16U /* 16 * 16 = 256 bytes */
 
 typedef struct {
     u32 uid;
@@ -238,6 +238,75 @@ static u32 get_file_crc(const char *path, u32 *out_size) {
     return 0;
 }
 
+static int consolidator_find_game_uid_in_file(const char *games_file,
+                                              u32 num_games,
+                                              const char *disc_id,
+                                              u32 *out_uid) {
+    if (!games_file || !disc_id || !out_uid || num_games == 0) return 0;
+    *out_uid = 0;
+
+    SceUID fd = sceIoOpen(games_file, PSP_O_RDONLY, 0777);
+    if (fd < 0) return 0;
+
+    sceIoLseek(fd, (SceOff)sizeof(RawGameHeader), PSP_SEEK_SET);
+    RawGameEntry chunk[CONSOLIDATOR_GAME_CHUNK_ENTRIES];
+    u32 remaining = num_games;
+    while (remaining > 0) {
+        u32 batch = (remaining > CONSOLIDATOR_GAME_CHUNK_ENTRIES) ? CONSOLIDATOR_GAME_CHUNK_ENTRIES : remaining;
+        SceSize want = (SceSize)(batch * sizeof(RawGameEntry));
+        int rd = sceIoRead(fd, chunk, want);
+        if (rd <= 0) break;
+        u32 got = (u32)(rd / (int)sizeof(RawGameEntry));
+        for (u32 i = 0; i < got; ++i) {
+            if (strcmp(chunk[i].game_id, disc_id) == 0) {
+                *out_uid = chunk[i].uid;
+                sceIoClose(fd);
+                return 1;
+            }
+        }
+        if (got < batch) break;
+        remaining -= batch;
+    }
+
+    sceIoClose(fd);
+    return 0;
+}
+
+static int consolidator_session_is_covered_in_file(const char *sessions_path,
+                                                   u32 game_uid,
+                                                   u32 timestamp,
+                                                   u32 required_duration) {
+    SceUID sfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
+    if (sfd < 0) return 0;
+
+    RawSessionEntry chunk[CONSOLIDATOR_SESS_CHUNK_ENTRIES];
+    int rd;
+    while ((rd = sceIoRead(sfd, chunk, sizeof(chunk))) > 0) {
+        u32 got = (u32)(rd / (int)sizeof(RawSessionEntry));
+        for (u32 i = 0; i < got; ++i) {
+            if (chunk[i].game_uid == game_uid && chunk[i].timestamp == timestamp) {
+                int ok = (required_duration <= chunk[i].duration) ? 1 : 0;
+                sceIoClose(sfd);
+                return ok;
+            }
+        }
+        if (rd < (int)sizeof(chunk)) break;
+    }
+
+    sceIoClose(sfd);
+    return 0;
+}
+
+static void extract_disc_id_from_journal_name(const char *d_name, char disc_id[16]) {
+    memset(disc_id, 0, 16);
+    const char *p = d_name + 4;
+    const char *dot = strstr(p, ".dat");
+    size_t id_len = dot ? (size_t)(dot - p) : strlen(p);
+    if (id_len >= 16U) id_len = 15U;
+    memcpy(disc_id, p, id_len);
+    disc_id[id_len] = '\0';
+}
+
 static void append_or_update_session(const char *sessions_path, const RawSessionEntry *se, u32 *out_new_count) {
     if (!sessions_path || !se) return;
 
@@ -337,6 +406,9 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
         }
     }
 
+    if (current_gen == 0xFFFFFFFFU) {
+        return GDIARY_ERR_UNSUPPORTED_VER;
+    }
     u32 target_gen = current_gen + 1;
 
     /* Step B: Create Generation Backup (Atomic Snapshot) */
@@ -370,22 +442,101 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
         }
     }
 
-    /* Step C: Prepare games.tmp and sessions.tmp */
-    /* Copy existing games and sessions if present */
-    RawGameEntry games[MAX_CONSOLIDATION_GAMES];
+    /* Step C: Prepare games.tmp and sessions.tmp in streaming (zero game-count cap, zero malloc) */
+    char batch_ids[CONSOLIDATOR_BATCH_IDS_MAX][16];
+    u32  batch_uids[CONSOLIDATOR_BATCH_IDS_MAX];
+    u32  batch_count = 0;
+    memset(batch_ids, 0, sizeof(batch_ids));
+    memset(batch_uids, 0, sizeof(batch_uids));
+
+    /* Pre-collect up to 16 journal disc_ids so they are resolved in a single pass during streaming copy */
+    SceUID pre_dfd = sceIoDopen(ctx->journals_dir);
+    if (pre_dfd >= 0) {
+        SceIoDirent dent;
+        memset(&dent, 0, sizeof(dent));
+        while (batch_count < CONSOLIDATOR_BATCH_IDS_MAX && sceIoDread(pre_dfd, &dent) > 0) {
+            if (strncmp(dent.d_name, "jrn_", 4) == 0) {
+                char did[16];
+                extract_disc_id_from_journal_name(dent.d_name, did);
+                if (did[0] != '\0') {
+                    int dup = 0;
+                    for (u32 b = 0; b < batch_count; ++b) {
+                        if (strcmp(batch_ids[b], did) == 0) { dup = 1; break; }
+                    }
+                    if (!dup) {
+                        memcpy(batch_ids[batch_count], did, 16);
+                        batch_count++;
+                    }
+                }
+            }
+            memset(&dent, 0, sizeof(dent));
+        }
+        sceIoDclose(pre_dfd);
+    }
+
     u32 num_games = 0;
     u32 next_uid = 1;
+    u32 max_uid_seen = 0;
+
+    SceUID gtfd = sceIoOpen(games_tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    if (gtfd < 0) return GDIARY_ERR_IO;
+
+    RawGameHeader placeholder_hdr;
+    memset(&placeholder_hdr, 0, sizeof(placeholder_hdr));
+    if (sceIoWrite(gtfd, &placeholder_hdr, sizeof(RawGameHeader)) != (int)sizeof(RawGameHeader)) {
+        sceIoClose(gtfd);
+        sceIoRemove(games_tmp);
+        return GDIARY_ERR_IO;
+    }
 
     if (has_existing_db) {
         SceUID egfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
         if (egfd >= 0) {
-            sceIoLseek(egfd, sizeof(RawGameHeader), PSP_SEEK_SET);
-            int n = sceIoRead(egfd, games, sizeof(games));
-            if (n > 0) {
-                num_games = (u32)(n / sizeof(RawGameEntry));
+            SceOff gsz = sceIoLseek(egfd, 0, PSP_SEEK_END);
+            u32 expected_entries = current_header.num_entries;
+            if (gsz >= (SceOff)sizeof(RawGameHeader)) {
+                u32 max_possible = (u32)((gsz - (SceOff)sizeof(RawGameHeader)) / (SceOff)sizeof(RawGameEntry));
+                if (expected_entries > max_possible) expected_entries = max_possible;
+            } else {
+                expected_entries = 0;
             }
-            next_uid = current_header.next_uid > 0 ? current_header.next_uid : (num_games + 1);
+
+            sceIoLseek(egfd, (SceOff)sizeof(RawGameHeader), PSP_SEEK_SET);
+            RawGameEntry g_chunk[CONSOLIDATOR_GAME_CHUNK_ENTRIES];
+            u32 remaining = expected_entries;
+            while (remaining > 0) {
+                u32 batch = (remaining > CONSOLIDATOR_GAME_CHUNK_ENTRIES) ? CONSOLIDATOR_GAME_CHUNK_ENTRIES : remaining;
+                SceSize want = (SceSize)(batch * sizeof(RawGameEntry));
+                int rd = sceIoRead(egfd, g_chunk, want);
+                if (rd <= 0) break;
+                u32 got = (u32)(rd / (int)sizeof(RawGameEntry));
+                if (got == 0) break;
+
+                SceSize to_write = (SceSize)(got * sizeof(RawGameEntry));
+                if (sceIoWrite(gtfd, g_chunk, to_write) != (int)to_write) {
+                    sceIoClose(egfd);
+                    sceIoClose(gtfd);
+                    sceIoRemove(games_tmp);
+                    return GDIARY_ERR_IO;
+                }
+
+                for (u32 i = 0; i < got; ++i) {
+                    if (g_chunk[i].uid > max_uid_seen) max_uid_seen = g_chunk[i].uid;
+                    for (u32 b = 0; b < batch_count; ++b) {
+                        if (batch_uids[b] == 0 && strcmp(g_chunk[i].game_id, batch_ids[b]) == 0) {
+                            batch_uids[b] = g_chunk[i].uid;
+                        }
+                    }
+                }
+                num_games += got;
+                if (got < batch) break;
+                remaining -= batch;
+            }
             sceIoClose(egfd);
+        }
+        next_uid = (current_header.next_uid > 0) ? current_header.next_uid : (num_games + 1U);
+        if (max_uid_seen >= next_uid && max_uid_seen < 0xFFFFFFFFU) {
+            next_uid = max_uid_seen + 1U;
         }
         copy_file(sessions_path, sessions_tmp);
     } else {
@@ -399,47 +550,76 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
     SceUID dfd = sceIoDopen(ctx->journals_dir);
     if (dfd >= 0) {
         SceIoDirent dent;
+        memset(&dent, 0, sizeof(dent));
         while (sceIoDread(dfd, &dent) > 0) {
-            if (strncmp(dent.d_name, "jrn_", 4) != 0) continue;
+            if (strncmp(dent.d_name, "jrn_", 4) != 0) {
+                memset(&dent, 0, sizeof(dent));
+                continue;
+            }
 
             char jpath[512];
             snprintf(jpath, sizeof(jpath), "%s/%s", ctx->journals_dir, dent.d_name);
 
             JournalEngine j_eng;
-            if (journal_engine_open(&j_eng, jpath) != GDIARY_OK) continue;
+            if (journal_engine_open(&j_eng, jpath) != GDIARY_OK) {
+                memset(&dent, 0, sizeof(dent));
+                continue;
+            }
 
             if (j_eng.total_valid_records == 0) {
                 journal_engine_close(&j_eng);
+                memset(&dent, 0, sizeof(dent));
                 continue;
             }
 
             char disc_id[16];
-            memset(disc_id, 0, sizeof(disc_id));
-            const char *p = dent.d_name + 4;
-            const char *dot = strstr(p, ".dat");
-            size_t id_len = dot ? (size_t)(dot - p) : strlen(p);
-            if (id_len >= sizeof(disc_id)) id_len = sizeof(disc_id) - 1;
-            memcpy(disc_id, p, id_len);
-            disc_id[id_len] = '\0';
+            extract_disc_id_from_journal_name(dent.d_name, disc_id);
 
-            /* Check or insert game entry */
+            /* Resolve game_uid: check batch cache first, then streaming lookup on games.tmp */
             int found_game = 0;
             u32 game_uid = 0;
-            for (u32 i = 0; i < num_games; i++) {
-                if (strcmp(games[i].game_id, disc_id) == 0) {
-                    found_game = 1;
-                    game_uid = games[i].uid;
+            int batch_idx = -1;
+            for (u32 b = 0; b < batch_count; ++b) {
+                if (strcmp(batch_ids[b], disc_id) == 0) {
+                    batch_idx = (int)b;
+                    if (batch_uids[b] > 0) {
+                        found_game = 1;
+                        game_uid = batch_uids[b];
+                    }
                     break;
                 }
             }
-            if (!found_game && num_games < MAX_CONSOLIDATION_GAMES) {
+            if (!found_game && batch_idx < 0) {
+                /* Overflow beyond 16 journals: close/reopen or scan games.tmp directly */
+                sceIoClose(gtfd);
+                found_game = consolidator_find_game_uid_in_file(games_tmp, num_games, disc_id, &game_uid);
+                gtfd = sceIoOpen(games_tmp, PSP_O_RDWR, 0777);
+                if (gtfd < 0) {
+                    journal_engine_close(&j_eng);
+                    sceIoDclose(dfd);
+                    return GDIARY_ERR_IO;
+                }
+                sceIoLseek(gtfd, (SceOff)(sizeof(RawGameHeader) + (SceOff)num_games * (SceOff)sizeof(RawGameEntry)), PSP_SEEK_SET);
+            }
+            if (!found_game) {
                 game_uid = next_uid++;
-                memset(&games[num_games], 0, sizeof(RawGameEntry));
-                games[num_games].uid = game_uid;
-                strncpy(games[num_games].game_id, disc_id, sizeof(games[num_games].game_id) - 1);
-                snprintf(games[num_games].game_name, sizeof(games[num_games].game_name), "Game %s", disc_id);
-                games[num_games].category = 0;
+                RawGameEntry new_ge;
+                memset(&new_ge, 0, sizeof(new_ge));
+                new_ge.uid = game_uid;
+                strncpy(new_ge.game_id, disc_id, sizeof(new_ge.game_id) - 1);
+                snprintf(new_ge.game_name, sizeof(new_ge.game_name), "Game %s", disc_id);
+                new_ge.category = 0;
+                if (sceIoWrite(gtfd, &new_ge, sizeof(new_ge)) != (int)sizeof(new_ge)) {
+                    journal_engine_close(&j_eng);
+                    sceIoDclose(dfd);
+                    sceIoClose(gtfd);
+                    sceIoRemove(games_tmp);
+                    return GDIARY_ERR_IO;
+                }
                 num_games++;
+                if (batch_idx >= 0) {
+                    batch_uids[batch_idx] = game_uid;
+                }
             }
 
             /* Aggregate session durations from journal records */
@@ -476,6 +656,7 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
             }
 
             journal_engine_close(&j_eng);
+            memset(&dent, 0, sizeof(dent));
         }
         sceIoDclose(dfd);
     }
@@ -484,7 +665,7 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
     u32 sessions_tmp_size = 0;
     u32 sessions_tmp_crc = get_file_crc(sessions_tmp, &sessions_tmp_size);
 
-    /* Write games.tmp */
+    /* Finalize games.tmp with trailing backup header and primary header */
     RawGameHeader new_header;
     memset(&new_header, 0, sizeof(new_header));
     new_header.magic = 0x444D4147;
@@ -496,14 +677,10 @@ int journal_consolidator_run(ConsolidatorContext *ctx) {
     new_header.paired_sessions_crc = sessions_tmp_crc;
     new_header.checksum = calculate_generic_checksum(&new_header, sizeof(RawGameHeader), offsetof(RawGameHeader, checksum));
 
-    SceUID gtfd = sceIoOpen(games_tmp, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (gtfd < 0) return GDIARY_ERR_IO;
-
-    sceIoWrite(gtfd, &new_header, sizeof(RawGameHeader));
-    if (num_games > 0) {
-        sceIoWrite(gtfd, games, num_games * sizeof(RawGameEntry));
-    }
     /* Trailing backup header required by data_loader.c */
+    sceIoWrite(gtfd, &new_header, sizeof(RawGameHeader));
+    /* Update primary header at offset 0 */
+    sceIoLseek(gtfd, 0, PSP_SEEK_SET);
     sceIoWrite(gtfd, &new_header, sizeof(RawGameHeader));
     sceIoClose(gtfd);
     sceIoSync("ms0:", 0);
@@ -596,43 +773,20 @@ int journal_consolidator_has_pending_work(const char *db_dir, const char *journa
         return 0; /* No journals directory -> nothing pending */
     }
 
-    /* Load existing games.dat strictly read-only */
-    RawGameEntry games[MAX_CONSOLIDATION_GAMES];
+    /* Read existing games.dat header count strictly read-only (zero malloc, zero 256 cap) */
     u32 num_games = 0;
     char games_path[256];
+    char sessions_path[256];
     snprintf(games_path, sizeof(games_path), "%s/games.dat", db);
+    snprintf(sessions_path, sizeof(sessions_path), "%s/sessions.dat", db);
     SceUID gfd = sceIoOpen(games_path, PSP_O_RDONLY, 0777);
     if (gfd >= 0) {
         RawGameHeader ghdr;
         if (sceIoRead(gfd, &ghdr, sizeof(RawGameHeader)) == sizeof(RawGameHeader) &&
             ghdr.magic == 0x444D4147) {
-            int n = sceIoRead(gfd, games, sizeof(games));
-            if (n > 0) {
-                num_games = (u32)(n / sizeof(RawGameEntry));
-            }
+            num_games = ghdr.num_entries;
         }
         sceIoClose(gfd);
-    }
-
-    /* Load existing sessions.dat strictly read-only */
-    RawSessionEntry *sessions = NULL;
-    u32 num_sessions = 0;
-    char sessions_path[256];
-    snprintf(sessions_path, sizeof(sessions_path), "%s/sessions.dat", db);
-    SceUID sfd = sceIoOpen(sessions_path, PSP_O_RDONLY, 0777);
-    if (sfd >= 0) {
-        SceOff ssz = sceIoLseek(sfd, 0, PSP_SEEK_END);
-        if (ssz > 0 && (ssz % (SceOff)sizeof(RawSessionEntry)) == 0) {
-            sessions = (RawSessionEntry *)malloc((size_t)ssz);
-            if (sessions) {
-                sceIoLseek(sfd, 0, PSP_SEEK_SET);
-                int srd = sceIoRead(sfd, sessions, (SceSize)ssz);
-                if (srd == (int)ssz) {
-                    num_sessions = (u32)(ssz / sizeof(RawSessionEntry));
-                }
-            }
-        }
-        sceIoClose(sfd);
     }
 
     int pending = 0;
@@ -667,23 +821,10 @@ int journal_consolidator_has_pending_work(const char *db_dir, const char *journa
         }
 
         char disc_id[16];
-        memset(disc_id, 0, sizeof(disc_id));
-        const char *p = dent.d_name + 4;
-        const char *dot = strstr(p, ".dat");
-        size_t id_len = dot ? (size_t)(dot - p) : strlen(p);
-        if (id_len >= sizeof(disc_id)) id_len = sizeof(disc_id) - 1;
-        memcpy(disc_id, p, id_len);
-        disc_id[id_len] = '\0';
+        extract_disc_id_from_journal_name(dent.d_name, disc_id);
 
         u32 game_uid = 0;
-        int found_game = 0;
-        for (u32 i = 0; i < num_games; i++) {
-            if (strcmp(games[i].game_id, disc_id) == 0) {
-                found_game = 1;
-                game_uid = games[i].uid;
-                break;
-            }
-        }
+        int found_game = consolidator_find_game_uid_in_file(games_path, num_games, disc_id, &game_uid);
 
         sceIoLseek(jfd, 0, PSP_SEEK_SET);
         u64 total_records = (u64)(jsz / 64);
@@ -710,17 +851,7 @@ int journal_consolidator_has_pending_work(const char *db_dir, const char *journa
 
             if (current_sess_id != rec.session_id) {
                 if (current_sess_id != 0 && current_duration > 0) {
-                    int sess_ok = 0;
-                    for (u32 s = 0; s < num_sessions; s++) {
-                        if (sessions && sessions[s].game_uid == game_uid &&
-                            sessions[s].timestamp == current_ts) {
-                            if (current_duration <= sessions[s].duration) {
-                                sess_ok = 1;
-                            }
-                            break;
-                        }
-                    }
-                    if (!sess_ok) {
+                    if (!consolidator_session_is_covered_in_file(sessions_path, game_uid, current_ts, current_duration)) {
                         pending = 1;
                         break;
                     }
@@ -736,20 +867,8 @@ int journal_consolidator_has_pending_work(const char *db_dir, const char *journa
         if (!pending && current_sess_id != 0 && current_duration > 0) {
             if (!found_game) {
                 pending = 1;
-            } else {
-                int sess_ok = 0;
-                for (u32 s = 0; s < num_sessions; s++) {
-                    if (sessions && sessions[s].game_uid == game_uid &&
-                        sessions[s].timestamp == current_ts) {
-                        if (current_duration <= sessions[s].duration) {
-                            sess_ok = 1;
-                        }
-                        break;
-                    }
-                }
-                if (!sess_ok) {
-                    pending = 1;
-                }
+            } else if (!consolidator_session_is_covered_in_file(sessions_path, game_uid, current_ts, current_duration)) {
+                pending = 1;
             }
         }
 
@@ -762,6 +881,5 @@ int journal_consolidator_has_pending_work(const char *db_dir, const char *journa
     }
 
     sceIoDclose(dfd);
-    if (sessions) free(sessions);
     return pending;
 }

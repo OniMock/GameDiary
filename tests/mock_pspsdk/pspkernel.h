@@ -48,7 +48,12 @@ int    sceIoRename(const char *oldname, const char *newname);
 int    sceIoMkdir(const char *dir, int mode);
 int    sceIoRmdir(const char *dir);
 int    sceIoSync(const char *device, unsigned int flag);
+typedef struct {
+    char d_name[256];
+} SceIoDirent;
+
 SceUID sceIoDopen(const char *dirname);
+int    sceIoDread(SceUID dir, SceIoDirent *entry);
 int    sceIoDclose(SceUID dir);
 
 /* Mock Kernel Utilities */

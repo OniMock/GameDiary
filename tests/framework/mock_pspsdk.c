@@ -12,6 +12,7 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/types.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <errno.h>
 #include <time.h>
@@ -453,18 +454,42 @@ int sceIoSync(const char *device, unsigned int flag) {
     return 0;
 }
 
+#define MAX_OPEN_DIRS 16
+static DIR *g_open_dirs[MAX_OPEN_DIRS] = {0};
+
 SceUID sceIoDopen(const char *dirname) {
     char host_path[512];
     translate_path(dirname, host_path, sizeof(host_path));
-    struct stat st;
-    if (stat(host_path, &st) == 0 && S_ISDIR(st.st_mode)) {
-        return 999;
+    DIR *d = opendir(host_path);
+    if (!d) return -1;
+    for (int i = 0; i < MAX_OPEN_DIRS; i++) {
+        if (!g_open_dirs[i]) {
+            g_open_dirs[i] = d;
+            return (SceUID)(1000 + i);
+        }
     }
+    closedir(d);
     return -1;
 }
 
+int sceIoDread(SceUID dir, SceIoDirent *entry) {
+    int idx = (int)dir - 1000;
+    if (idx < 0 || idx >= MAX_OPEN_DIRS || !g_open_dirs[idx] || !entry) return -1;
+    struct dirent *de;
+    while ((de = readdir(g_open_dirs[idx])) != NULL) {
+        if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
+        memset(entry, 0, sizeof(*entry));
+        snprintf(entry->d_name, sizeof(entry->d_name), "%s", de->d_name);
+        return 1;
+    }
+    return 0;
+}
+
 int sceIoDclose(SceUID dir) {
-    (void)dir;
+    int idx = (int)dir - 1000;
+    if (idx < 0 || idx >= MAX_OPEN_DIRS || !g_open_dirs[idx]) return -1;
+    closedir(g_open_dirs[idx]);
+    g_open_dirs[idx] = NULL;
     return 0;
 }
 

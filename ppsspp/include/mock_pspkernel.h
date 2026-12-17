@@ -212,6 +212,7 @@ void   mock_set_fail_open_skip(int skip, int count);
 void   mock_set_fail_read(int count);
 void   mock_set_fail_write(int count);
 void   mock_set_fail_close(int count);
+void   mock_set_fail_close_skip(int skip, int count);
 void   mock_set_fail_write_skip(int skip, int count);
 void   mock_set_write_limit(size_t limit);
 void   mock_set_fail_sync(int count);

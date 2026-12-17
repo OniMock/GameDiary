@@ -206,6 +206,18 @@ static void test_backup_import_preserves_session_counter_and_history(void) {
     ASSERT_EQ(rd, 32U);
     ASSERT_EQ(memcmp(counter_before, counter_after, 32), 0);
 
+    /* Verify transactional BINDING_GENERATION created backup.manifest & consolidation.manifest
+     * and cleaned import.intent / import.commit */
+    char bman_path[256], cman_path[256], imp_intent[256], imp_commit[256];
+    snprintf(bman_path, sizeof(bman_path), "%s/db/backup.manifest", k_base_dir);
+    snprintf(cman_path, sizeof(cman_path), "%s/db/consolidation.manifest", k_base_dir);
+    snprintf(imp_intent, sizeof(imp_intent), "%s/db/%s", k_base_dir, IMPORT_INTENT_FILE);
+    snprintf(imp_commit, sizeof(imp_commit), "%s/db/%s", k_base_dir, IMPORT_COMMIT_FILE);
+    ASSERT_TRUE(mock_vfs_file_exists(bman_path));
+    ASSERT_TRUE(mock_vfs_file_exists(cman_path));
+    ASSERT_FALSE(mock_vfs_file_exists(imp_intent));
+    ASSERT_FALSE(mock_vfs_file_exists(imp_commit));
+
     data_free();
 }
 

@@ -13,7 +13,7 @@
 #define MAX_VFS_FILES 128
 #define MAX_VFS_FDS   32
 #define MAX_VFS_DIRS  16
-#define MAX_FILE_SIZE (512 * 1024)
+#define MAX_FILE_SIZE (2 * 1024 * 1024)
 
 typedef struct {
     char path[256];
@@ -49,6 +49,7 @@ static int    s_fail_read_skip = 0;
 static int    s_fail_write = 0;
 static int    s_fail_write_skip = 0;
 static int    s_fail_close = 0;
+static int    s_fail_close_skip = 0;
 static size_t s_write_limit = 0;
 static int    s_fail_sync = 0;
 static int    s_fail_sync_skip = 0;
@@ -92,6 +93,7 @@ void mock_vfs_reset(void) {
     s_fail_write = 0;
     s_fail_write_skip = 0;
     s_fail_close = 0;
+    s_fail_close_skip = 0;
     s_write_limit = 0;
     s_fail_sync = 0;
     s_fail_sync_skip = 0;
@@ -188,7 +190,8 @@ size_t mock_vfs_get_file_size(const char *path) {
 void mock_set_fail_open(int fail) { s_fail_open = fail; }
 void mock_set_fail_read(int count) { s_fail_read = count; }
 void mock_set_fail_write(int count) { s_fail_write = count; }
-void mock_set_fail_close(int count) { s_fail_close = count; }
+void mock_set_fail_close(int count) { s_fail_close = count; s_fail_close_skip = 0; }
+void mock_set_fail_close_skip(int skip, int count) { s_fail_close_skip = skip; s_fail_close = count; }
 void mock_set_write_limit(size_t limit) { s_write_limit = limit; }
 void mock_set_fail_sync(int count) { s_fail_sync = count; s_fail_sync_skip = 0; }
 void mock_set_fail_sync_skip(int skip, int count) { s_fail_sync_skip = skip; s_fail_sync = count; }
@@ -252,7 +255,9 @@ int sceIoClose(SceUID fd) {
         return -1;
     }
     s_fds[idx].is_open = 0;
-    if (s_fail_close > 0) {
+    if (s_fail_close_skip > 0) {
+        s_fail_close_skip--;
+    } else if (s_fail_close > 0) {
         s_fail_close--;
         return -1;
     }

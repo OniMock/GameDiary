@@ -19,7 +19,8 @@ OBJS = src/main.o src/poc_tests.o \
        src/osd_notification.o \
        src/real_clock.o \
        ../src/common/storage.o \
-       ../src/common/utils.o
+       ../src/common/utils.o \
+       ../src/common/db_tx_recovery.o
 
 INCDIR = include ../include ../lib
 CFLAGS = -O2 -Os -G0 -Wall -Wextra -fshort-wchar -fno-pic -mno-check-zero-division -Iinclude -I../include -I../lib

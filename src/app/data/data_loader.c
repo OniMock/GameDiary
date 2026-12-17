@@ -16,6 +16,7 @@
 #include "app/data/data_loader.h"
 #include "common/utils.h"
 #include "common/db_schema.h"
+#include "common/db_tx_recovery.h"
 #include <pspkernel.h>
 #include <psprtc.h>
 #include <stdio.h>
@@ -120,6 +121,15 @@ int data_load_all(void) {
 
     /* Free any previously loaded data to ensure an idempotent, clean state */
     data_free();
+
+    /* Reconcile any pending import or consolidation transaction before loading DB */
+    char db_dir[256];
+    char journals_dir[280];
+    snprintf(db_dir, sizeof(db_dir), "%s" GDIARY_BASE_DIR "/" GDIARY_DB_DIR, prefix);
+    snprintf(journals_dir, sizeof(journals_dir), "%s/journals", db_dir);
+    if (db_tx_reconcile_pending(db_dir, journals_dir, NULL) < 0) {
+        return -4;
+    }
 
     // 1. Load games.dat
     char path[256];

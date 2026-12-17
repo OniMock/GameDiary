@@ -11,6 +11,7 @@
 #include "app/data/data_backup.h"
 #include "app/data/data_loader.h"
 #include "common/db_schema.h"
+#include "common/db_tx_recovery.h"
 #include "common/utils.h"
 #include "common/debug.h"
 #include "cJSON/cJSON.h"
@@ -147,14 +148,50 @@ int data_backup_import(void) {
     }
 
     const char *prefix = utils_get_device_prefix();
-    char games_path[256];
-    snprintf(games_path, sizeof(games_path), "%s%s/%s/%s", prefix, GDIARY_BASE_DIR, GDIARY_DB_DIR, GAMES_DAT);
-    char sessions_path[256];
-    snprintf(sessions_path, sizeof(sessions_path), "%s%s/%s/%s", prefix, GDIARY_BASE_DIR, GDIARY_DB_DIR, SESSIONS_DAT);
+    utils_ensure_storage_dirs(prefix);
 
-    // Write games.dat
-    SceUID g_fd = sceIoOpen(games_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+    char db_dir[256];
+    char journals_dir[280];
+    snprintf(db_dir, sizeof(db_dir), "%s%s/%s", prefix, GDIARY_BASE_DIR, GDIARY_DB_DIR);
+    snprintf(journals_dir, sizeof(journals_dir), "%s/journals", db_dir);
+
+    /* PREFLIGHT: Reconcile any pending import/consolidation transaction before importing */
+    if (db_tx_reconcile_pending(db_dir, journals_dir, NULL) < 0) {
+        if (map) free(map);
+        cJSON_Delete(root);
+        return -6;
+    }
+
+    u32 target_gen = 0;
+    if (db_tx_allocate_target_gen(db_dir, &target_gen) != DB_TX_OK) {
+        if (map) free(map);
+        cJSON_Delete(root);
+        return -6;
+    }
+
+    ImportIntent intent;
+    memset(&intent, 0, sizeof(intent));
+    intent.target_gen_id = target_gen;
+
+    /* SNAPSHOT_PRE: Back up existing games.dat + sessions.dat before staging */
+    if (db_tx_snapshot_preimport(db_dir, &intent) != DB_TX_OK) {
+        if (map) free(map);
+        cJSON_Delete(root);
+        return -6;
+    }
+
+    char games_tmp_path[280];
+    char sessions_tmp_path[280];
+    snprintf(games_tmp_path, sizeof(games_tmp_path), "%s/%s", db_dir, GAMES_IMPORT_TMP);
+    snprintf(sessions_tmp_path, sizeof(sessions_tmp_path), "%s/%s", db_dir, SESSIONS_IMPORT_TMP);
+
+    /* Build UID map & write games.import.tmp entries first (header finalized after sessions CRC) */
+    SceUID g_fd = sceIoOpen(games_tmp_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
     if (g_fd < 0) {
+        g_fd = sceIoOpen(games_tmp_path, PSP_O_RDWR | PSP_O_CREAT, 0777);
+    }
+    if (g_fd < 0) {
+        db_tx_abort_staging(db_dir);
         if (map) free(map);
         cJSON_Delete(root);
         return -6;
@@ -167,28 +204,34 @@ int data_backup_import(void) {
     h.num_entries = 0;
     h.next_uid = 1;
 
-    // Leave space for primary header
-    sceIoLseek(g_fd, sizeof(GameRegistryHeader), PSP_SEEK_SET);
+    int io_err = 0;
+    if (sceIoWrite(g_fd, &h, sizeof(GameRegistryHeader)) != (int)sizeof(GameRegistryHeader)) {
+        io_err = 1;
+    }
 
     cJSON *g_item;
     int idx = 0;
     cJSON_ArrayForEach(g_item, games_arr) {
+        if (io_err) break;
         cJSON *j_id = cJSON_GetObjectItemCaseSensitive(g_item, "game_id");
         cJSON *j_name = cJSON_GetObjectItemCaseSensitive(g_item, "name");
         cJSON *j_api = cJSON_GetObjectItemCaseSensitive(g_item, "apitype");
         cJSON *j_cat = cJSON_GetObjectItemCaseSensitive(g_item, "category");
 
-        if (cJSON_IsString(j_id) && j_id->valuestring != NULL) {
+        if (cJSON_IsString(j_id) && j_id->valuestring != NULL && j_id->valuestring[0] != '\0') {
             GameEntry entry;
             memset(&entry, 0, sizeof(GameEntry));
             entry.uid = h.next_uid++;
-            
+
             snprintf(entry.game_id, sizeof(entry.game_id), "%s", j_id->valuestring);
             if (cJSON_IsString(j_name)) snprintf(entry.game_name, sizeof(entry.game_name), "%s", j_name->valuestring);
             if (cJSON_IsString(j_api)) snprintf(entry.apitype_str, sizeof(entry.apitype_str), "%s", j_api->valuestring);
-            if (cJSON_IsNumber(j_cat)) entry.category = j_cat->valueint;
+            if (cJSON_IsNumber(j_cat)) entry.category = (u8)j_cat->valueint;
 
-            sceIoWrite(g_fd, &entry, sizeof(GameEntry));
+            if (sceIoWrite(g_fd, &entry, sizeof(GameEntry)) != (int)sizeof(GameEntry)) {
+                io_err = 1;
+                break;
+            }
             h.num_entries++;
 
             if (map && idx < game_count) {
@@ -199,23 +242,19 @@ int data_backup_import(void) {
         }
     }
 
-    // Finalize header
-    h.ready_flag = GAMEDIARY_MAGIC;
-    h.checksum = calculate_generic_checksum(&h, 32, offsetof(GameRegistryHeader, checksum));
+    /* Stage sessions.import.tmp */
+    SceUID s_fd = -1;
+    if (!io_err) {
+        s_fd = sceIoOpen(sessions_tmp_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
+        if (s_fd < 0) {
+            s_fd = sceIoOpen(sessions_tmp_path, PSP_O_RDWR | PSP_O_CREAT, 0777);
+        }
+        if (s_fd < 0) {
+            io_err = 1;
+        }
+    }
 
-    // Write primary header
-    sceIoLseek(g_fd, 0, PSP_SEEK_SET);
-    sceIoWrite(g_fd, &h, sizeof(GameRegistryHeader));
-
-    // Write backup header at end
-    sceIoLseek(g_fd, 0, PSP_SEEK_END);
-    sceIoWrite(g_fd, &h, sizeof(GameRegistryHeader));
-
-    sceIoClose(g_fd);
-
-    // Write sessions.dat
-    SceUID s_fd = sceIoOpen(sessions_path, PSP_O_WRONLY | PSP_O_CREAT | PSP_O_TRUNC, 0777);
-    if (s_fd >= 0) {
+    if (!io_err && s_fd >= 0) {
         cJSON *s_item;
         cJSON_ArrayForEach(s_item, sessions_arr) {
             cJSON *j_id = cJSON_GetObjectItemCaseSensitive(s_item, "game_id");
@@ -225,7 +264,7 @@ int data_backup_import(void) {
             if (cJSON_IsString(j_id) && cJSON_IsNumber(j_dur) && cJSON_IsNumber(j_ts)) {
                 u32 session_uid = 0;
                 if (map) {
-                    for (int k = 0; k < game_count; k++) {
+                    for (int k = 0; k < idx; k++) {
                         if (strcmp(map[k].game_id, j_id->valuestring) == 0) {
                             session_uid = map[k].uid;
                             break;
@@ -236,17 +275,59 @@ int data_backup_import(void) {
                 if (session_uid > 0) {
                     SessionEntry entry;
                     entry.game_uid = session_uid;
-                    entry.duration = j_dur->valueint;
-                    entry.timestamp = j_ts->valueint;
-                    sceIoWrite(s_fd, &entry, sizeof(SessionEntry));
+                    entry.duration = (u32)j_dur->valueint;
+                    entry.timestamp = (u32)j_ts->valueint;
+                    if (sceIoWrite(s_fd, &entry, sizeof(SessionEntry)) != (int)sizeof(SessionEntry)) {
+                        io_err = 1;
+                        break;
+                    }
                 }
             }
         }
-        sceIoClose(s_fd);
+        if (sceIoClose(s_fd) < 0) {
+            io_err = 1;
+        }
+        s_fd = -1;
+    }
+
+    if (s_fd >= 0) sceIoClose(s_fd);
+
+    u32 staged_sessions_crc = 0;
+    if (!io_err) {
+        if (db_tx_calc_file_crc(sessions_tmp_path, &staged_sessions_crc, NULL) != DB_TX_OK) {
+            io_err = 1;
+        }
+    }
+
+    if (!io_err) {
+        /* Finalize games.import.tmp headers bound to target_gen and staged_sessions_crc */
+        h.ready_flag = GAMEDIARY_MAGIC;
+        h.reserved[0] = target_gen;
+        h.reserved[1] = staged_sessions_crc;
+        h.checksum = calculate_generic_checksum(&h, sizeof(GameRegistryHeader), offsetof(GameRegistryHeader, checksum));
+
+        if (sceIoLseek(g_fd, 0, PSP_SEEK_SET) < 0 ||
+            sceIoWrite(g_fd, &h, sizeof(GameRegistryHeader)) != (int)sizeof(GameRegistryHeader) ||
+            sceIoLseek(g_fd, 0, PSP_SEEK_END) < 0 ||
+            sceIoWrite(g_fd, &h, sizeof(GameRegistryHeader)) != (int)sizeof(GameRegistryHeader)) {
+            io_err = 1;
+        }
+    }
+
+    if (sceIoClose(g_fd) < 0) {
+        io_err = 1;
     }
 
     if (map) free(map);
     cJSON_Delete(root);
 
-    return 0;
+    if (io_err) {
+        db_tx_abort_staging(db_dir);
+        return -7;
+    }
+
+    /* Validate structurally, commit (PREPARED -> COMMITTED), promote, purge journals,
+     * bind generation manifests (B1..B5), and finalize (F1..F5). */
+    int tx_res = db_tx_execute_staged_import(db_dir, journals_dir, &intent, NULL);
+    return (tx_res == DB_TX_OK) ? 0 : -8;
 }

@@ -599,6 +599,18 @@ static int tracker_thread_entry(SceSize args, void *argp) {
              rec_ret, boot_rec.status, (unsigned int)boot_rec.generation_id, (unsigned int)boot_rec.games_count, (unsigned int)boot_rec.sessions_count, boot_rec.details);
     tracker_log(boot_msg);
 
+    if (rec_ret != GDIARY_OK || boot_rec.status == RECOVERY_FAILED) {
+        s_runtime_state = TRACKER_RUN_STATE_SAFE_DORMANT;
+        s_error_cause = TRACKER_ERR_CAUSE_STORAGE_IO;
+        tracker_log("[GameDiaryPPSSPP] Boot recovery failed. Entering SAFE_DORMANT; skipping tracker_core and journal I/O.\n");
+        while (g_running) {
+            if (tracker_wait_tick_or_stop(1000000)) {
+                break;
+            }
+        }
+        return 0;
+    }
+
     // Category filter: check if tracking this category is enabled in plugin.dat
     if (!plugin_config_should_capture(&info)) {
         char cmsg[192];

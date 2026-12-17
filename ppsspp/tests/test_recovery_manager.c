@@ -783,34 +783,37 @@ TEST_CASE(test_recovery_external_games_dat_error_matrix) {
     ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
     ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
 
-    /* 11. OOM on valid_uids (L280-282) and OOM on sbuf (L339-342) -> TIER2_RESTORE */
+    /* 11. Zero-malloc validation: OOM on malloc MUST NOT prevent adopting a valid external DB */
     helper_stage_external_db(db, 1, 1, 0, 0);
     mock_set_fail_malloc(1);
     ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
     mock_set_fail_malloc(0);
-    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+    ASSERT_EQ(res.status, RECOVERY_STABLE_GEN);
 
     helper_stage_external_db(db, 1, 1, 0, 0);
-    mock_set_fail_malloc_skip(1, 1); /* valid_uids ok, sbuf OOM */
+    mock_set_fail_malloc_skip(1, 1);
     ASSERT_EQ(recovery_manager_check_and_recover(db, jr, &res), GDIARY_OK);
     mock_set_fail_malloc(0);
-    ASSERT_EQ(res.status, RECOVERY_TIER2_RESTORE);
+    ASSERT_EQ(res.status, RECOVERY_STABLE_GEN);
 
-    /* 12. Write/rename failures during adopt_external_database_transactional (with 1 session so sbak_tmp is written!) */
+    /* 12. Write/rename failures during adopt_external_database_transactional -> RECOVERY_FAILED (NEVER destructive Tier 2!) */
     helper_stage_external_db(db, 1, 1, 0, 0);
     mock_set_fail_write(1);
-    recovery_manager_check_and_recover(db, jr, &res);
+    ASSERT_TRUE(recovery_manager_check_and_recover(db, jr, &res) != GDIARY_OK);
     mock_set_fail_write(0);
+    ASSERT_EQ(res.status, RECOVERY_FAILED);
 
     helper_stage_external_db(db, 1, 1, 0, 0);
-    mock_set_fail_write_skip(1, 1); /* gbak_tmp ok, sbak_tmp write fails -> L449-451 */
-    recovery_manager_check_and_recover(db, jr, &res);
+    mock_set_fail_write_skip(1, 1); /* gbak_tmp ok, sbak_tmp write fails */
+    ASSERT_TRUE(recovery_manager_check_and_recover(db, jr, &res) != GDIARY_OK);
     mock_set_fail_write_skip(0, 0);
+    ASSERT_EQ(res.status, RECOVERY_FAILED);
 
     helper_stage_external_db(db, 1, 1, 0, 0);
-    mock_set_fail_rename(1); /* L466-468 */
-    recovery_manager_check_and_recover(db, jr, &res);
+    mock_set_fail_rename(1);
+    ASSERT_TRUE(recovery_manager_check_and_recover(db, jr, &res) != GDIARY_OK);
     mock_set_fail_rename(0);
+    ASSERT_EQ(res.status, RECOVERY_FAILED);
 
     /* 13. PSP additions desync: valid 12B session appended while games.dat stays at Gen 1 -> L626-627 */
     helper_stage_external_db(db, 1, 0, 0, 0);

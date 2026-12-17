@@ -30,6 +30,7 @@ void run_test_input_combo(void);
 void run_test_osd_notification(void);
 void run_test_tracker_toggle(void);
 void run_clock_integration_tests(void);
+void run_import_persistence_tests(void);
 
 int main(void) {
     printf("=====================================================\n");
@@ -93,8 +94,11 @@ int main(void) {
     printf("\n[19/20] Running Tracker Hotkey Toggle & Persistence Tests...\n");
     run_test_tracker_toggle();
 
-    printf("\n[20/20] Running Deterministic Clock Integration Tests (T-11-E/F)...\n");
+    printf("\n[20/21] Running Deterministic Clock Integration Tests (T-11-E/F)...\n");
     run_clock_integration_tests();
+
+    printf("\n[21/21] Running Transactional Import & Streaming Persistence Tests...\n");
+    run_import_persistence_tests();
 
     printf("\n=====================================================\n");
     printf("  Test Summary: Total=%d | Passed=%d | Failed=%d\n",

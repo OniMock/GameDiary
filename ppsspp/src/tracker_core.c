@@ -353,7 +353,12 @@ int tracker_core_init_ex(TrackerCore *core, const char *db_dir, const char *jour
     /* 1. Recovery on boot (skipped if caller such as main.c already executed it) */
     if (!skip_boot_recovery) {
         RecoveryResult rec_res;
-        recovery_manager_check_and_recover(core->db_dir, core->journals_dir, &rec_res);
+        int rec_ret = recovery_manager_check_and_recover(core->db_dir, core->journals_dir, &rec_res);
+        if (rec_ret != GDIARY_OK || rec_res.status == RECOVERY_FAILED) {
+            core->is_initialized = 0;
+            core->is_paused = 1;
+            return (rec_ret != GDIARY_OK) ? rec_ret : GDIARY_ERR_IO;
+        }
     }
 
     /* 2. Migration check and execution if legacy journal exists */
